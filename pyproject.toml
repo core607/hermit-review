@@ -1,0 +1,14 @@
+[project]
+name = "hermit-review"
+version = "0.0.1"
+description = "Let a coding agent review pull requests with read-only access to the whole repository."
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = ["codebuddy-agent-sdk"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["hermit_review", "hermit_review.platforms"]

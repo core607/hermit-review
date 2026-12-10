@@ -1,0 +1,66 @@
+# hermit-review
+
+让 coding agent 在 PR 的完整代码里评审，而不是只看 diff。
+
+流程：webhook → 入队后立即返回 → worker 拉仓库（部分克隆）→ 本地算 diff → agent 用只读工具读代码 → 解析 JSON → 发成 PR 评论。
+
+现在是最小骨架（实验性，还没在真实 PR 上端到端跑过）：核心模块能单独用、有离线测试；平台适配和服务入口还没写。
+
+## 目录
+
+```
+hermit_review/
+  workspace.py      拉仓库、切到 PR 提交、算 diff、清理临时目录（令牌不落盘）
+  agent.py          跑 CodeBuddy SDK：只放行 Read/Grep/Glob，路径限定在仓库目录
+  prompt.py         默认提示词，规定输出 JSON 格式
+  result.py         容错解析 JSON，排成 Markdown 评论
+  review_queue.py   进程内队列：固定 worker、按 PR+提交去重、只评最新提交
+  pipeline.py       串起来评审一个 PR（不发评论）
+  logs.py           日志带评审 ID，按一次请求筛出完整过程
+  platforms/
+    base.py         平台接口：parse_event / post_comment
+    gitee.py        Gitee 适配（待实现）
+examples/review_once.py   本地手动评审一个 PR
+tests/test_basic.py       离线测试：python -m unittest discover -s tests
+```
+
+## 设计约束
+
+- 依赖只有 Python 标准库、git（>= 2.31）、codebuddy-agent-sdk；不依赖任何具体公司的代码，方便直接复制进别的项目。
+- 模型只能用 Read、Grep、Glob，不放进 allowed_tools，每次调用都经过 can_use_tool 检查路径；Bash、Write、Edit 等全部禁用。PR 内容按不可信输入处理。
+- 令牌通过 GIT_CONFIG_* 环境变量注入 Authorization 头，不写进远程地址和 .git/config。
+- 只允许 https/http/ssh 拉代码；分支名、提交号不能以 - 开头；仓库里的符号链接检出成普通文件，仓库里的 .codebuddy 目录直接删掉，只加载用户级配置。
+- CodeBuddy CLI 对工作目录里的读操作直接放行、不经过 can_use_tool，所以**跑服务的账号的用户级配置里不要加 trustedDirectories，也不要给 Read/Grep/Glob 加 allow 规则**，否则路径限制会失效。
+- 模型输出发成评论前会打断 @（防止 @ 到真人），超长截断。
+- 发评论前由调用方决定是否真的发（DRY_RUN），pipeline 本身不写任何东西。
+
+## 日志
+
+```python
+from hermit_review import setup_logging
+setup_logging()   # 自己配 handler 的话记得 handler.addFilter(ReviewContextFilter())
+```
+
+每条日志都带 `[评审ID PR@提交]`，评审 ID 在入队时生成（`Job.review_id`），webhook 可以把它返回给调用方，之后 `grep 评审ID` 就是这次评审的全部过程：
+
+```
+INFO [a1b2c3d4 owner/repo#12@0123456789ab] hermit_review.review_queue: 已入队，当前排队 0 个
+INFO [a1b2c3d4 owner/repo#12@0123456789ab] hermit_review.workspace: 代码就绪：head=… diff=5321 字，用时 2.1s
+INFO [a1b2c3d4 owner/repo#12@0123456789ab] hermit_review.agent: [第1步] 调用 Read {"file_path": "app/service.py"}
+WARNING [a1b2c3d4 owner/repo#12@0123456789ab] hermit_review.agent: [第2步] 拒绝 Read {"file_path": "/etc/passwd"}：只能读取仓库目录里的文件
+INFO [a1b2c3d4 owner/repo#12@0123456789ab] hermit_review.agent: agent 结束：48.3s，7 轮，调用工具 9 次，拒绝 1 次
+```
+
+INFO 只记开始/结束和每次工具调用（一行），被拒绝的调用是 WARNING。模型的思考和说的话、工具结果（预览和全文）、最终输出全文、CLI 自己的 stderr 都在 DEBUG。同样的每一步也记在 `ReviewOutcome.steps` 里（思考、说的话、工具调用、工具结果、被拒绝的调用），`on_step` 回调可以实时拿到，用来做展示页面。
+
+## 待办
+
+- [ ] platforms/gitee.py：解析 PR webhook（open/update）、校验签名、发评论（v5 / v8，api_base 可配以支持私有化部署）
+- [ ] 其他平台：GitHub、GitLab
+- [ ] service：FastAPI 入口（收 webhook → parse_event → 入队 → 202），配置全部来自环境变量，默认 DRY_RUN=true
+- [ ] agent 后端可替换：CodeBuddy 之外接 Claude Code / Codex 等，统一成“给目录和提示词，返回文本”
+- [ ] 拉代码前校验仓库域名白名单（目前令牌会发给 repo_url 指向的任何 https 地址，repo_url 应来自可信配置或已验签的 webhook）
+- [ ] fork 来的 PR（源分支在别的仓库）
+- [ ] 用真实 payload 和 PR 做 fixtures，补集成测试
+- [ ] 多副本部署时的共享队列（Redis 等）
+- [ ] 大 diff 的分块策略；评审结果按行内评论发布

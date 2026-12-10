@@ -1,0 +1,68 @@
+"""评审一个 PR 的完整流程：拉仓库 → 算 diff → 跑 agent → 解析 → 排版。不负责发评论。"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from .logs import current_context, new_review_id, review_context
+from .platforms.base import PullRequest
+from .prompt import DEFAULT_PROMPT, build_prompt
+from .result import Review, finalize_comment, parse_review, render_markdown, sanitize
+from .workspace import DEFAULT_PROTOCOLS, checkout
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class ReviewOutcome:
+    head_sha: str
+    review: Review | None
+    markdown: str
+    raw_text: str
+    tool_calls: int
+    duration_s: float = 0.0
+    steps: list[dict[str, Any]] = field(default_factory=list)   # 模型每一步，见 agent.AgentRun.steps
+
+
+async def review_pull_request(pr: PullRequest, *, git_username: str | None = None,
+                              git_token: str | None = None, model: str | None = None,
+                              prompt_template: str = DEFAULT_PROMPT, max_turns: int = 30,
+                              timeout: float = 900, work_dir: str | None = None,
+                              allow_protocols: str = DEFAULT_PROTOCOLS,
+                              on_step=None, review_id: str | None = None) -> ReviewOutcome:
+    """review_id：日志里的评审 ID。在 ReviewQueue 里跑时已经带上了，不用传；单独调用时不传会自动生成。"""
+    from .agent import run_review  # 延迟导入：没装 SDK 时，其余模块照样能用、能测
+
+    ctx = contextlib.nullcontext()
+    if review_id or current_context() == "-":
+        ctx = review_context(review_id or new_review_id(), pr.key, pr.head_sha or "")
+    with ctx:
+        started = time.monotonic()
+        log.info("开始评审 %s：%s -> %s", pr.key, pr.source_branch, pr.target_branch)
+        ws = await checkout(pr.repo_url, pr.source_branch, pr.target_branch, head_sha=pr.head_sha,
+                            username=git_username, token=git_token, base_dir=work_dir,
+                            allow_protocols=allow_protocols)
+        try:
+            prompt = build_prompt(ws.diff, ws.diff_truncated, prompt_template)
+            run = await run_review(ws.path, prompt, model=model, max_turns=max_turns,
+                                   timeout=timeout, on_step=on_step)
+        finally:
+            ws.cleanup()
+
+        try:
+            review = parse_review(run.text)
+            markdown = render_markdown(review, ws.head_sha)
+            log.info("解析完成：%d 个问题（%s）", len(review.findings),
+                     ", ".join(f"{f.severity}:{f.file}" for f in review.findings) or "无")
+        except ValueError as exc:
+            log.warning("模型输出不是约定的 JSON（%s），原样返回", exc)
+            review, markdown = None, finalize_comment(sanitize(run.text))
+        duration = round(time.monotonic() - started, 2)
+        log.info("评审结束，总用时 %.1fs", duration)
+        return ReviewOutcome(head_sha=ws.head_sha, review=review, markdown=markdown,
+                             raw_text=run.text, tool_calls=len(run.tool_calls),
+                             duration_s=duration, steps=run.steps)
