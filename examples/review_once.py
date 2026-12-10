@@ -3,6 +3,7 @@
 用法：
     set GIT_USERNAME=你的用户名
     set GIT_TOKEN=你的令牌
+    set GIT_TRUSTED_ORIGIN=https://git.example.com
     python examples/review_once.py <仓库 clone 地址> <源分支> <目标分支> [模型 id]
 
 需要：git、pip install codebuddy-agent-sdk，并配好 CodeBuddy 的模型（models.json + CODEBUDDY_API_KEY）。
@@ -23,10 +24,11 @@ from hermit_review.platforms.base import PullRequest  # noqa: E402
 async def main() -> None:
     repo_url, source, target = sys.argv[1:4]
     model = sys.argv[4] if len(sys.argv) > 4 else None
-    pr = PullRequest(key=f"{repo_url}#{source}", number="", repo_url=repo_url,
+    pr = PullRequest(key=f"manual#{source}", number="", repo_url=repo_url,
                      source_branch=source, target_branch=target)
     outcome = await review_pull_request(pr, git_username=os.getenv("GIT_USERNAME"),
-                                        git_token=os.getenv("GIT_TOKEN"), model=model)
+                                        git_token=os.getenv("GIT_TOKEN"), model=model,
+                                        trusted_git_origin=os.getenv("GIT_TRUSTED_ORIGIN"))
     print(f"\n用时 {outcome.duration_s}s，调用工具 {outcome.tool_calls} 次\n")
     print(outcome.markdown)
 

@@ -57,11 +57,11 @@ def finalize_comment(body: str) -> str:
 def parse_review(text: str) -> Review:
     data = _extract_json(text)
     findings = []
-    items = data.get("findings") or []
+    items = data.get("findings")
     if not isinstance(items, list):
         raise ValueError("findings 不是列表")
     for item in items:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or not isinstance(item.get("title"), str) or not item["title"].strip():
             continue
         severity = str(item.get("severity", "low")).lower()
         line = item.get("line")
@@ -73,17 +73,21 @@ def parse_review(text: str) -> Review:
             detail=str(item.get("detail", "")).strip(),
             suggestion=str(item.get("suggestion", "")).strip(),
         ))
+    if items and not findings:
+        raise ValueError("没有有效的问题条目")
     findings.sort(key=lambda f: SEVERITY_ORDER[f.severity])
     return Review(summary=str(data.get("summary", "")).strip(), findings=findings)
 
 
-def render_markdown(review: Review, head_sha: str | None = None) -> str:
+def render_markdown(review: Review, head_sha: str | None = None, *, partial: bool = False) -> str:
     lines = ["## AI 代码评审", ""]
     if head_sha:
         lines += [f"评审提交：`{head_sha[:12]}`", ""]
+    if partial:
+        lines += ["仅部分评审：补丁或变更清单超过上限，未覆盖全部改动。", ""]
     lines += [sanitize(review.summary) or "（没有总结）", ""]
     if not review.findings:
-        lines.append("没有发现需要处理的问题。")
+        lines.append("在已评审的改动中没有发现需要处理的问题。" if partial else "没有发现需要处理的问题。")
         return finalize_comment("\n".join(lines) + "\n")
     for i, f in enumerate(review.findings, 1):
         where = sanitize(f"{f.file}:{f.line}" if f.line else f.file).replace("`", "'")

@@ -1,16 +1,4 @@
-"""在拉下来的仓库里跑 CodeBuddy agent：只读工具 + 只能读仓库目录里的文件。
-
-只放行 Read、Grep、Glob 三个自带工具；它们不放进 allowed_tools（那样会自动放行），
-跳出仓库目录的访问会走到 can_use_tool 回调，被拒绝。
-
-注意 CLI 自己的规则：工作目录（以及用户级配置里的 trustedDirectories、permissions.allow）
-里面的读操作不会经过回调，直接放行。所以：
-- 跑服务的账号，用户级 CodeBuddy 配置里不要加 trustedDirectories 和 Read/Grep/Glob 的 allow 规则；
-- 仓库里的符号链接在 checkout 时已经变成普通文本文件（见 workspace.py），不能借它读到目录外。
-
-日志：INFO 只有开始/结束和每次工具调用（一行），被拒绝的调用是 WARNING；
-模型的思考、说的话、工具结果在 DEBUG。完整的每一步都记在 AgentRun.steps 里，也可以用 on_step 实时拿。
-"""
+"""用 CodeBuddy 的只读工具评审工作区；工具约束不替代操作系统隔离。"""
 
 from __future__ import annotations
 
@@ -18,13 +6,14 @@ import asyncio
 import dataclasses
 import json
 import logging
+import os
 import time
 from contextlib import aclosing
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
-from codebuddy_agent_sdk import (AssistantMessage, CodeBuddyAgentOptions, PermissionResultAllow,
+from codebuddy_agent_sdk import (AssistantMessage, CodeBuddyAgentOptions, ErrorMessage, HookMatcher, PermissionResultAllow,
                                  PermissionResultDeny, ResultMessage, SystemMessage, TextBlock,
                                  ThinkingBlock, ToolResultBlock, ToolUseBlock, UserMessage, query)
 
@@ -76,15 +65,16 @@ def _result_text(content: Any) -> str:
     return "\n".join(parts)
 
 
-def _inside(root: Path, candidate: str) -> bool:
-    target = Path(candidate)
-    if not target.is_absolute():
-        target = root / target
-    try:
-        target.resolve().relative_to(root)
-        return True
-    except ValueError:
-        return False
+def _validated_path(root: Path, value: object) -> Path:
+    if not isinstance(value, str) or not value or value.casefold().startswith(("~", "@", "file:")):
+        raise ValueError("不支持的路径格式")
+    if "\\" in value or any(ord(char) < 32 for char in value):
+        raise ValueError("不支持的路径格式")
+    if PureWindowsPath(value).drive and not Path(value).is_absolute():
+        raise ValueError("不支持的路径格式")
+    target = (root / value).resolve()
+    target.relative_to(root)
+    return target
 
 
 def make_path_guard(root: Path, on_deny: Callable[[str, dict, str], None] | None = None):
@@ -98,14 +88,24 @@ def make_path_guard(root: Path, on_deny: Callable[[str, dict, str], None] | None
     async def guard(tool_name: str, tool_input: dict[str, Any], _options: Any):
         if tool_name not in READ_ONLY_TOOLS:
             return deny(tool_name, tool_input, f"评审时不允许使用 {tool_name}")
+        updated = dict(tool_input)
         for key in PATH_KEYS:
             value = tool_input.get(key)
-            if value and not _inside(root, str(value)):
-                return deny(tool_name, tool_input, f"只能读取仓库目录里的文件：{value}")
-        pattern = str(tool_input.get("pattern") or "")
-        if tool_name == "Glob" and (Path(pattern).is_absolute() or ".." in Path(pattern).parts):
-            return deny(tool_name, tool_input, f"Glob 只能在仓库目录里查找：{pattern}")
-        return PermissionResultAllow()
+            if value is None:
+                continue
+            try:
+                updated[key] = _validated_path(root, value).as_posix()
+            except (ValueError, OSError, RuntimeError):
+                return deny(tool_name, tool_input, "只接受仓库内的普通路径")
+        if tool_name == "Glob":
+            pattern = tool_input.get("pattern")
+            # Keep shell-style basics only; fallback glob engines can interpret
+            # alternation and platform-specific path syntax differently.
+            if (not isinstance(pattern, str) or pattern.startswith(("/", "@", "~"))
+                    or any(char in pattern for char in "\\:{}")
+                    or ".." in pattern.split("/")):
+                return deny(tool_name, tool_input, "Glob 只接受仓库内的相对匹配模式")
+        return PermissionResultAllow(updated_input=updated)
 
     return guard
 
@@ -138,19 +138,40 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                     json.dumps(tool_input, ensure_ascii=False)[:300], reason)
         record("denied", tool=tool_name, input=tool_input, reason=reason)
 
+    guard = make_path_guard(workdir, on_deny)
+
+    async def pre_tool_use(hook_input, _tool_use_id, _context):
+        # In-workdir calls need no approval in CodeBuddy; validate those too.
+        decision = await guard(hook_input.get("tool_name"), hook_input.get("tool_input") or {}, None)
+        if isinstance(decision, PermissionResultDeny):
+            return {"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                "permissionDecisionReason": decision.message,
+            }}
+        return {}
+
+    base_options = base_options or CodeBuddyAgentOptions()
+    env = dict(base_options.env)
+    for key in os.environ.keys() | env.keys():
+        if key.upper() in {"GIT_TOKEN", "GIT_USERNAME", "GIT_CONFIG_PARAMETERS"} or key.upper().startswith("GIT_CONFIG_"):
+            env[key] = ""
+    env.update(CODEBUDDY_DISABLE_SYSTEM_REMINDER_MD="1", CODEBUDDY_DISABLE_AUTO_MEMORY="1")
     options = dataclasses.replace(
-        base_options or CodeBuddyAgentOptions(),
+        base_options,
         cwd=str(workdir),
         tools=list(READ_ONLY_TOOLS),
         allowed_tools=[],
         disallowed_tools=list(DENIED_TOOLS),
         permission_mode="default",
-        can_use_tool=make_path_guard(workdir, on_deny),
+        can_use_tool=guard,
+        hooks={"PreToolUse": [HookMatcher(hooks=[pre_tool_use])]},
         max_turns=max_turns,
         agents=None,
         persist_session=False,
-        # 只读用户级配置；不加载仓库里的项目级配置（PR 作者可控，可能带 hooks 或权限规则）
-        setting_sources=["user"],
+        setting_sources=[],
+        mcp_servers={},
+        env=env,
+        extra_args={**base_options.extra_args, "strict-mcp-config": None, "no-plugin-management": None},
         stderr=lambda line: cli_log.debug("%s", line.rstrip()),
     )
     if model:
@@ -159,9 +180,10 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
     log.info("agent 开始：model=%s workdir=%s max_turns=%d timeout=%ss prompt=%d 字",
              options.model or "(默认)", workdir, max_turns, timeout, len(prompt))
     last_text = ""
+    finished = False
 
     async def consume():
-        nonlocal last_text, turn
+        nonlocal last_text, turn, finished
         # aclosing：被取消或超时时立刻关闭生成器，SDK 会在它的 finally 里结束 CLI 子进程
         async with aclosing(query(prompt=prompt, options=options)) as messages:
             async for message in messages:
@@ -181,11 +203,14 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                             log.info("[第%d步] 调用 %s %s", turn, block.name,
                                      json.dumps(block.input, ensure_ascii=False)[:200])
                             record("tool_call", id=block.id, tool=block.name, input=block.input)
-                    if texts:
-                        last_text = "".join(texts)  # 只保留最后一条，不把整个过程拼在一起
+                    if any(isinstance(block, ToolUseBlock) for block in message.content):
+                        last_text = ""
+                    elif texts:
+                        last_text = "".join(texts)
                     if message.error:
-                        log.warning("[第%d步] 模型返回错误：%s", turn, message.error)
-                        record("error", error=message.error)
+                        run.is_error = True
+                        log.warning("[第%d步] 模型返回错误", turn)
+                        record("error", error="assistant_error")
                 elif isinstance(message, UserMessage) and isinstance(message.content, list):
                     for block in message.content:
                         if isinstance(block, ToolResultBlock):
@@ -202,15 +227,20 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                 elif isinstance(message, SystemMessage):
                     log.debug("系统消息 %s %s", message.subtype,
                               json.dumps(message.data, ensure_ascii=False, default=str)[:500])
+                elif isinstance(message, ErrorMessage):
+                    run.is_error = True
+                    record("error", error="stream_error")
+                    break
                 elif isinstance(message, ResultMessage):
+                    finished = True
                     run.num_turns = message.num_turns
-                    run.is_error = message.is_error
+                    run.is_error |= message.is_error or bool(message.errors)
                     run.usage = message.usage
                     run.cost_usd = message.total_cost_usd
                     if message.result:
                         run.text = message.result
                     if message.errors:
-                        log.warning("agent 报错：%s", message.errors)
+                        log.warning("agent 报错")
 
     try:
         await asyncio.wait_for(consume(), timeout)
@@ -221,7 +251,8 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
     except asyncio.CancelledError:
         log.info("agent 被取消，已进行 %d 步", turn)
         raise
-    if not run.text:
+    run.is_error |= not finished
+    if not run.text and not run.is_error:
         run.text = last_text
     run.duration_s = round(time.monotonic() - started, 2)
     record("result", text=run.text, is_error=run.is_error)

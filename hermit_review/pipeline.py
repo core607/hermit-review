@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import tempfile
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .logs import current_context, new_review_id, review_context
 from .platforms.base import PullRequest
 from .prompt import DEFAULT_PROMPT, build_prompt
-from .result import Review, finalize_comment, parse_review, render_markdown, sanitize
+from .result import Review, parse_review, render_markdown
 from .workspace import DEFAULT_PROTOCOLS, checkout
 
 log = logging.getLogger(__name__)
@@ -32,7 +34,7 @@ async def review_pull_request(pr: PullRequest, *, git_username: str | None = Non
                               git_token: str | None = None, model: str | None = None,
                               prompt_template: str = DEFAULT_PROMPT, max_turns: int = 30,
                               timeout: float = 900, work_dir: str | None = None,
-                              allow_protocols: str = DEFAULT_PROTOCOLS,
+                              allow_protocols: str = DEFAULT_PROTOCOLS, trusted_git_origin: str | None = None,
                               on_step=None, review_id: str | None = None) -> ReviewOutcome:
     """review_id：日志里的评审 ID。在 ReviewQueue 里跑时已经带上了，不用传；单独调用时不传会自动生成。"""
     from .agent import run_review  # 延迟导入：没装 SDK 时，其余模块照样能用、能测
@@ -45,22 +47,34 @@ async def review_pull_request(pr: PullRequest, *, git_username: str | None = Non
         log.info("开始评审 %s：%s -> %s", pr.key, pr.source_branch, pr.target_branch)
         ws = await checkout(pr.repo_url, pr.source_branch, pr.target_branch, head_sha=pr.head_sha,
                             username=git_username, token=git_token, base_dir=work_dir,
-                            allow_protocols=allow_protocols)
+                            allow_protocols=allow_protocols, trusted_git_origin=trusted_git_origin)
         try:
-            prompt = build_prompt(ws.diff, ws.diff_truncated, prompt_template)
+            # CLI 会预处理用户消息；只有工具结果可以包含不可信的 diff。
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=ws.path,
+                                             prefix="hermit-diff-", suffix=".patch", delete=False) as patch:
+                patch.write(ws.diff)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=ws.path,
+                                             prefix="hermit-files-", suffix=".txt", delete=False) as manifest:
+                manifest.write(ws.changed_files)
+            prompt = build_prompt(
+                f"请用 Read 分段读取 {Path(patch.name).name}（补丁）和 {Path(manifest.name).name}（变更文件）",
+                ws.diff_truncated or ws.manifest_truncated, prompt_template,
+            )
             run = await run_review(ws.path, prompt, model=model, max_turns=max_turns,
                                    timeout=timeout, on_step=on_step)
         finally:
             ws.cleanup()
 
         try:
+            if run.is_error:
+                raise ValueError("模型未成功完成评审")
             review = parse_review(run.text)
-            markdown = render_markdown(review, ws.head_sha)
+            markdown = render_markdown(review, ws.head_sha, partial=ws.diff_truncated or ws.manifest_truncated)
             log.info("解析完成：%d 个问题（%s）", len(review.findings),
                      ", ".join(f"{f.severity}:{f.file}" for f in review.findings) or "无")
         except ValueError as exc:
-            log.warning("模型输出不是约定的 JSON（%s），原样返回", exc)
-            review, markdown = None, finalize_comment(sanitize(run.text))
+            log.warning("评审未完成：%s", type(exc).__name__)
+            review, markdown = None, "AI 评审未完成，无法给出结论。请重试。"
         duration = round(time.monotonic() - started, 2)
         log.info("评审结束，总用时 %.1fs", duration)
         return ReviewOutcome(head_sha=ws.head_sha, review=review, markdown=markdown,

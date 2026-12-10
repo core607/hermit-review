@@ -1,16 +1,10 @@
-"""进程内的评审队列：固定数量的 worker、按 key 去重、同一个 PR 只评最新的提交。
-
-同一个 PR 推了新提交时：还在排队的旧任务直接跳过；正在跑的旧任务立即取消
-（handler 会收到 asyncio.CancelledError，应在 finally 里清理临时目录、结束子进程），
-然后开始评审最新的提交。
-
-只适合单进程、单副本部署；服务重启会丢掉排队中的任务。多副本时需要换成 Redis 之类的共享队列。
-"""
+"""单进程队列：每个 PR 至多占一个排队位置，替换评审须等旧 handler 清理完毕。"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
@@ -21,102 +15,145 @@ log = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class Job:
-    pr_key: str        # 标识一个 PR，例如 "owner/repo#12"
-    head_sha: str      # 这次要评审的提交
-    payload: object    # 交给 handler 的任意数据
-    # 评审 ID，所有日志都带着它；webhook 可以把它返回给调用方，之后按它筛日志
+    pr_key: str
+    head_sha: str
+    payload: object
     review_id: str = field(default_factory=new_review_id)
+    # 平台提供的单调事件序号（不是本机接收顺序）；用于区分强推回滚和旧事件重投。
+    sequence: int | None = None
 
 
 Handler = Callable[[Job], Awaitable[None]]
 
 
+@dataclass
+class _Running:
+    job: Job
+    task: asyncio.Task
+    cancelled: bool = False
+
+    def cancel(self) -> None:
+        if not self.cancelled and not self.task.done():
+            self.cancelled = True
+            self.task.cancel()
+
+
 class ReviewQueue:
-    def __init__(self, handler: Handler, workers: int = 1):
+    def __init__(self, handler: Handler, workers: int = 1, *, capacity: int = 256,
+                 history_size: int = 4096):
+        if min(workers, capacity, history_size) < 1:
+            raise ValueError("workers、capacity、history_size 必须为正")
         self._handler = handler
-        self._queue: asyncio.Queue[Job] = asyncio.Queue()
-        self._pending: set[tuple[str, str]] = set()
-        self._latest: dict[str, str] = {}
-        self._running: dict[str, tuple[str, asyncio.Task]] = {}   # pr_key -> (head_sha, 任务)
         self._workers = workers
+        self._capacity = capacity
+        self._history_size = history_size
+        self._queue: asyncio.Queue[str | None] = asyncio.Queue()
+        self._pending: dict[str, Job] = {}
+        self._running: dict[str, _Running] = {}
+        self._seen: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._sequences: OrderedDict[str, tuple[int, str, bool]] = OrderedDict()
         self._tasks: list[asyncio.Task] = []
+        self._closed = False
+
+    def _remember(self, history, key, value) -> None:
+        history[key] = value
+        history.move_to_end(key)
+        if len(history) > self._history_size:
+            history.popitem(last=False)
 
     def submit(self, job: Job) -> bool:
-        """加入队列；同一个 PR 的同一个提交已经在排队或正在跑时返回 False。
-
-        如果这个 PR 正在评审一个更旧的提交，会立刻取消它。
-        """
-        with review_context(job.review_id, job.pr_key, job.head_sha):
-            key = (job.pr_key, job.head_sha)
-            self._latest[job.pr_key] = job.head_sha
-            running = self._running.get(job.pr_key)
-            if running and running[0] != job.head_sha and not running[1].done():
-                log.info("有新提交，取消正在进行的 %s@%s", job.pr_key, running[0][:12])
-                running[1].cancel()
-            if key in self._pending:
-                log.info("重复的请求，忽略（同一个提交已在排队或评审中）")
+        """重复或过时返回 False；满载抛 QueueFull；stop 后拒绝接单。"""
+        if self._closed:
+            raise RuntimeError("队列已关闭")
+        pr = job.pr_key
+        key = (pr, job.head_sha)
+        pending = self._pending.get(pr)
+        running = self._running.get(pr)
+        current = pending or (running.job if running else None)
+        previous = self._sequences.get(pr)
+        if job.sequence is not None:
+            if previous:
+                last_sequence, last_sha, failed = previous
+                retry = failed and job.sequence == last_sequence and job.head_sha == last_sha
+                if job.sequence <= last_sequence and not retry:
+                    return False
+            elif current and current.sequence is not None and job.sequence <= current.sequence:
                 return False
-            self._pending.add(key)
-            self._queue.put_nowait(job)
-            log.info("已入队，当前排队 %d 个", self._queue.qsize())
-            return True
+        elif key in self._seen or (current and current.head_sha == job.head_sha):
+            return False
+
+        if current is None and len(self._pending) >= self._capacity:
+            raise asyncio.QueueFull
+        if job.sequence is not None:
+            self._remember(self._sequences, pr, (job.sequence, job.head_sha, False))
+            if current is None and previous and not previous[2] and job.head_sha == previous[1]:
+                return False
+        self._remember(self._seen, key, None)
+        if current and current.head_sha == job.head_sha:
+            return False
+
+        self._pending[pr] = job
+        if running:
+            running.cancel()
+        elif not pending:
+            self._queue.put_nowait(pr)
+        with review_context(job.review_id, pr, job.head_sha):
+            log.info("已入队，当前等待 %d 个 PR", len(self._pending))
+        return True
 
     def is_latest(self, job: Job) -> bool:
-        """handler 在发评论前可以再查一次，防止极端情况下发出过时的结果。"""
-        return self._latest.get(job.pr_key) == job.head_sha
-
-    async def _run_one(self, job: Job) -> None:
-        # 同一个 PR 的旧任务刚被取消、可能还在清理，等它收尾完再开始
-        previous = self._running.get(job.pr_key)
-        if previous and not previous[1].done():
-            await asyncio.gather(previous[1], return_exceptions=True)
-        if not self.is_latest(job):
-            log.info("跳过：这个 PR 已经有更新的提交")
-            return
-        log.info("开始处理")
-        task = asyncio.create_task(self._handler(job))   # 会继承当前的评审 ID
-        self._running[job.pr_key] = (job.head_sha, task)
-        try:
-            await task
-        except asyncio.CancelledError:
-            if asyncio.current_task().cancelling():   # 是 worker 自己被停掉，继续往外抛
-                task.cancel()
-                raise
-            log.info("已取消")
-        finally:
-            if self._running.get(job.pr_key, (None, None))[1] is task:
-                del self._running[job.pr_key]
+        pending = self._pending.get(job.pr_key)
+        running = self._running.get(job.pr_key)
+        latest = pending or (running.job if running else None)
+        return not self._closed and latest is not None and latest.review_id == job.review_id
 
     async def _work(self) -> None:
         while True:
-            job = await self._queue.get()
-            with review_context(job.review_id, job.pr_key, job.head_sha):
-                try:
-                    await self._run_one(job)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    log.exception("评审失败")
-                finally:
-                    self._pending.discard((job.pr_key, job.head_sha))
-                    self._forget_if_idle(job.pr_key)
-                    self._queue.task_done()
-
-    def _forget_if_idle(self, pr_key: str) -> None:
-        # 这个 PR 没有排队和进行中的任务了，就不用再记它的最新提交，免得字典越长越大
-        if pr_key in self._running or any(k == pr_key for k, _ in self._pending):
-            return
-        self._latest.pop(pr_key, None)
+            pr = await self._queue.get()
+            try:
+                if pr is None:
+                    return
+                job = self._pending.pop(pr)
+                with review_context(job.review_id, pr, job.head_sha):
+                    running = _Running(job, asyncio.create_task(self._handler(job)))
+                    self._running[pr] = running
+                    try:
+                        await running.task
+                    except asyncio.CancelledError:
+                        log.info("已取消")
+                    except Exception:
+                        log.exception("评审失败")
+                        if self.is_latest(job):
+                            self._seen.pop((pr, job.head_sha), None)
+                            previous = self._sequences.get(pr)
+                            if previous and previous[1] == job.head_sha:
+                                self._remember(self._sequences, pr, (previous[0], previous[1], True))
+                    finally:
+                        del self._running[pr]
+                        if pr in self._pending:
+                            self._queue.put_nowait(pr)
+            finally:
+                self._queue.task_done()
 
     def start(self) -> None:
+        if self._closed:
+            raise RuntimeError("队列已关闭")
         if not self._tasks:
             self._tasks = [asyncio.create_task(self._work()) for _ in range(self._workers)]
 
     async def stop(self) -> None:
-        for task in self._tasks:
-            task.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
-        self._tasks = []
+        if not self._closed:
+            self._closed = True
+            self._pending.clear()
+            while not self._queue.empty():
+                self._queue.get_nowait()
+                self._queue.task_done()
+            for running in self._running.values():
+                running.cancel()
+            for _ in self._tasks:
+                self._queue.put_nowait(None)
+        # Cancelling one caller waiting on stop must not cancel cleanup again.
+        await asyncio.shield(asyncio.gather(*self._tasks))
 
     async def join(self) -> None:
         await self._queue.join()

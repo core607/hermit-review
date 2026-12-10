@@ -5,7 +5,7 @@
 
 DEFAULT_PROMPT = """你是一名严格的代码评审员。当前工作目录就是这个 PR 合并前最新提交的完整代码。
 
-下面是这次 PR 相对目标分支的改动（git diff）：
+这次 PR 的补丁和变更文件保存在当前工作区：
 
 <diff>
 {diff}
@@ -33,7 +33,7 @@ DEFAULT_PROMPT = """你是一名严格的代码评审员。当前工作目录就
 }}
 没有发现问题时 findings 为空数组。"""
 
-TRUNCATED_NOTE = "\n（diff 太长，上面只截取了前面一部分。其余改动请自己用工具在仓库里查看。）\n"
+TRUNCATED_NOTE = "\n（补丁或变更文件清单已截断，本次只能做部分评审。可用工具核对工作树里仍存在的相关文件。）\n"
 
 
 def build_prompt(diff: str, truncated: bool = False, template: str = DEFAULT_PROMPT) -> str:
