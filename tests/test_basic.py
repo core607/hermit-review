@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
@@ -15,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hermit_review.logs import LOG_FORMAT, ReviewContextFilter  # noqa: E402
+from hermit_review.logs import LOG_FORMAT, ReviewContextFilter, setup_logging  # noqa: E402
 from hermit_review.prompt import build_prompt  # noqa: E402
 from hermit_review.result import MAX_COMMENT_CHARS, Finding, Review, parse_review, render_markdown  # noqa: E402
 from hermit_review.review_queue import Job, ReviewQueue  # noqa: E402
@@ -82,7 +83,7 @@ class ResultTest(unittest.TestCase):
         body = render_markdown(review)
         self.assertNotIn("@all", body)
         self.assertNotIn("@someone", body)
-        self.assertLessEqual(len(body), MAX_COMMENT_CHARS + 50)
+        self.assertLessEqual(len(body), MAX_COMMENT_CHARS)
         self.assertIn("已截断", body)
 
     def test_prompt_keeps_braces(self):
@@ -230,6 +231,38 @@ class QueueTest(unittest.TestCase):
 
         asyncio.run(asyncio.wait_for(scenario(), 2))
 
+    def test_review_status_and_async_failure_callback(self):
+        async def scenario():
+            errors = []
+
+            async def handler(job):
+                if job.head_sha == "bad":
+                    raise ValueError("test failure")
+
+            async def on_failure(job, error):
+                await asyncio.sleep(0)
+                errors.append((job.review_id, type(error)))
+
+            q = ReviewQueue(handler, on_failure=on_failure)
+            replaced = Job("r#1", "old", None)
+            failed = Job("r#1", "bad", None, sequence=2)
+            next_job = Job("r#2", "ok", None)
+            q.submit(replaced)
+            q.submit(failed)
+            q.submit(next_job)
+            self.assertEqual(q.status(replaced.review_id), "superseded")
+            self.assertEqual(q.status(failed.review_id), "queued")
+            q.start()
+            with self.assertLogs("hermit_review.review_queue", logging.ERROR):
+                await q.join()
+            self.assertEqual(q.status(failed.review_id), "failed")
+            self.assertEqual(q.status(next_job.review_id), "completed")
+            self.assertEqual(errors, [(failed.review_id, ValueError)])
+            self.assertTrue(q.submit(Job("r#1", "bad", None, sequence=2)))
+            await q.stop()
+
+        asyncio.run(scenario())
+
     def test_logs_carry_review_id(self):
         stream = io.StringIO()
         handler = logging.StreamHandler(stream)
@@ -260,6 +293,27 @@ class QueueTest(unittest.TestCase):
         self.assertTrue(any("[rid00001 r#1@a1]" in l and "working on a1" in l for l in lines))
         self.assertTrue(any("[rid00002 r#2@b1]" in l and "working on b1" in l for l in lines))
         self.assertFalse(q.is_latest(Job("r#1", "a1", None)))
+
+
+
+class LoggingTest(unittest.TestCase):
+    def test_setup_is_idempotent_and_reuses_host_handlers(self):
+        root = logging.getLogger()
+        host = logging.getLogger("uvicorn.error")
+        root_handler = logging.StreamHandler(io.StringIO())
+        host_handler = logging.StreamHandler(io.StringIO())
+        try:
+            with patch.object(root, "handlers", [root_handler]), patch.object(root, "setLevel"), \
+                    patch.object(host, "handlers", [host_handler]):
+                setup_logging()
+                setup_logging()
+                self.assertEqual(root.handlers, [root_handler])
+                for handler in (root_handler, host_handler):
+                    self.assertEqual(len(handler.filters), 1)
+                    self.assertIsInstance(handler.filters[0], ReviewContextFilter)
+        finally:
+            root_handler.close()
+            host_handler.close()
 
 
 def make_repo(tmp):
@@ -393,6 +447,11 @@ class WorkspaceTest(unittest.TestCase):
                                     "https://trusted.invalid")
         authenticated = _git_env("https", origin, "user", "test-token")
         self.assertIn("http.https://trusted.invalid/.extraHeader", authenticated.values())
+        def header_for(url):
+            return subprocess.run(["git", "config", "--get-urlmatch", "http.extraHeader", url],
+                                  env=authenticated, capture_output=True, text=True).stdout
+        self.assertTrue(header_for("https://trusted.invalid/project").startswith("Authorization: Basic "))
+        self.assertFalse(header_for("https://other.invalid/project"))
         self.assertEqual(authenticated["GIT_CONFIG_VALUE_0"], "false")
         self.assertFalse(any("Authorization" in value for value in _git_env("").values()))
 
@@ -480,14 +539,65 @@ class AgentTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(asyncio.wait_for(scenario(Path(tmp)), 2))
 
+    @unittest.skipIf(os.name == "nt", "测试传输使用可执行脚本")
+    def test_sdk_subprocess_roundtrip_and_async_step(self):
+        from codebuddy_agent_sdk import CodeBuddyAgentOptions
+        from hermit_review.agent import run_review
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp).resolve()
+            cli = workdir / "fake-cli"
+            cli.write_text("#!/usr/bin/env python3\n" + textwrap.dedent("""
+                import json
+                import os
+                import sys
+
+                def receive():
+                    return json.loads(sys.stdin.readline())
+
+                def send(message):
+                    print(json.dumps(message), flush=True)
+
+                initialization = receive()
+                assert "--strict-mcp-config" in sys.argv
+                assert not os.environ.get("GIT_TOKEN")
+                callback_id = initialization["request"]["hooks"]["PreToolUse"][0]["hookCallbackIds"][0]
+                send({"type": "control_response", "response": {"subtype": "success",
+                      "request_id": initialization["request_id"], "response": {}}})
+                assert receive()["type"] == "user"
+                send({"type": "control_request", "request_id": "read-test",
+                      "request": {"subtype": "hook_callback", "callback_id": callback_id,
+                                  "input": {"tool_name": "Read", "tool_input": {"file_path": "draft.py"}}}})
+                call = receive()["response"]["response"]["hookSpecificOutput"]
+                assert call["updatedInput"]["file_path"] == os.path.join(os.getcwd(), "draft.py")
+                send({"type": "result", "subtype": "success", "num_turns": 1,
+                      "result": json.dumps({"summary": "ok", "findings": []}), "is_error": False})
+                sys.stdin.read()
+            """), encoding="utf-8")
+            cli.chmod(0o700)
+            observed = []
+
+            async def on_step(step):
+                await asyncio.sleep(0)
+                observed.append(step["kind"])
+
+            with patch.dict(os.environ, {"GIT_TOKEN": "test-token"}):
+                run = asyncio.run(run_review(workdir, "Synthetic review", timeout=5,
+                                             base_options=CodeBuddyAgentOptions(codebuddy_code_path=cli),
+                                             on_step=on_step))
+            self.assertFalse(run.is_error)
+            self.assertEqual(parse_review(run.text).summary, "ok")
+            self.assertEqual(observed, ["result"])
+
     def test_pipeline_keeps_patch_out_of_prompt_and_does_not_publish_failures(self):
         from hermit_review.agent import AgentRun
-        from hermit_review.pipeline import review_pull_request
-        from hermit_review.platforms.base import PullRequest
-        from hermit_review.workspace import Workspace
+        from hermit_review import review_pull_request, PullRequest, Workspace
+        from codebuddy_agent_sdk import CodeBuddyAgentOptions
 
         async def scenario(workdir):
-            async def review(path, prompt, **_):
+            config = CodeBuddyAgentOptions(thinking={"type": "disabled"})
+            async def review(path, prompt, *, base_options, **_):
+                self.assertIs(base_options, config)
                 self.assertNotIn("PATCH_PAYLOAD", prompt)
                 self.assertEqual(next(path.glob("hermit-diff-*.patch")).read_text(), "PATCH_PAYLOAD")
                 return AgentRun(text='{"summary": "PRIVATE_RAW", "findings": []}', is_error=True)
@@ -496,7 +606,7 @@ class AgentTest(unittest.TestCase):
             pr = PullRequest("test#1", "1", "https://example.invalid/test", "head", "base")
             with patch("hermit_review.pipeline.checkout", AsyncMock(return_value=ws)), \
                     patch("hermit_review.agent.run_review", review):
-                outcome = await review_pull_request(pr)
+                outcome = await review_pull_request(pr, base_options=config)
             self.assertIsNone(outcome.review)
             self.assertNotIn("PRIVATE_RAW", outcome.markdown)
 

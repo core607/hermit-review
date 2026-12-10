@@ -78,7 +78,8 @@ def sanitize(text: str) -> str:
 
 def finalize_comment(body: str) -> str:
     if len(body) > MAX_COMMENT_CHARS:
-        body = body[:MAX_COMMENT_CHARS].rstrip() + "\n\n（评论过长，已截断）\n"
+        suffix = "\n\n（评论过长，已截断）\n"
+        body = body[: MAX_COMMENT_CHARS - len(suffix)].rstrip() + suffix
     return body
 
 

@@ -21,7 +21,7 @@ _current: contextvars.ContextVar[str] = contextvars.ContextVar("hermit_review_co
 
 
 def new_review_id() -> str:
-    return uuid.uuid4().hex[:8]
+    return uuid.uuid4().hex[:12]
 
 
 def current_context() -> str:
@@ -51,9 +51,16 @@ class ReviewContextFilter(logging.Filter):
 
 
 def setup_logging(level: int = logging.INFO, handler: logging.Handler | None = None) -> None:
-    handler = handler or logging.StreamHandler()
-    handler.addFilter(ReviewContextFilter())
-    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    """复用宿主已配置的 handler；不改宿主格式，也不重复添加过滤器。"""
     root = logging.getLogger()
-    root.addHandler(handler)
+    if handler is None and not root.handlers:
+        handler = logging.StreamHandler()
+    if handler is not None:
+        handler.setFormatter(logging.Formatter(LOG_FORMAT))
+        root.addHandler(handler)  # logging already deduplicates identical handlers.
+    hosts = (root, logging.getLogger("uvicorn"), logging.getLogger("uvicorn.error"),
+             logging.getLogger("uvicorn.access"))
+    for existing in {item for logger in hosts for item in logger.handlers}:
+        if not any(isinstance(added, ReviewContextFilter) for added in existing.filters):
+            existing.addFilter(ReviewContextFilter())
     root.setLevel(level)

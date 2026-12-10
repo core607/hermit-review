@@ -8,13 +8,17 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 from .logs import current_context, new_review_id, review_context
 from .platforms.base import PullRequest
 from .prompt import DEFAULT_PROMPT, build_prompt
 from .result import Review, parse_review, render_markdown
 from .workspace import DEFAULT_PROTOCOLS, checkout
+
+if TYPE_CHECKING:
+    from codebuddy_agent_sdk import CodeBuddyAgentOptions
+    from .agent import StepCallback
 
 log = logging.getLogger(__name__)
 
@@ -36,7 +40,8 @@ async def review_pull_request(pr: PullRequest, *, git_username: str | None = Non
                               timeout: float = 900, work_dir: str | None = None,
                               git_timeout: float = 300,
                               allow_protocols: str = DEFAULT_PROTOCOLS, trusted_git_origin: str | None = None,
-                              on_step=None, review_id: str | None = None) -> ReviewOutcome:
+                              base_options: CodeBuddyAgentOptions | None = None,
+                              on_step: StepCallback | None = None, review_id: str | None = None) -> ReviewOutcome:
     """review_id：日志里的评审 ID。在 ReviewQueue 里跑时已经带上了，不用传；单独调用时不传会自动生成。"""
     from .agent import run_review  # 延迟导入：没装 SDK 时，其余模块照样能用、能测
 
@@ -64,7 +69,7 @@ async def review_pull_request(pr: PullRequest, *, git_username: str | None = Non
                 ws.diff_truncated or ws.manifest_truncated, prompt_template,
             )
             run = await run_review(ws.path, prompt, model=model, max_turns=max_turns,
-                                   timeout=timeout, on_step=on_step)
+                                   timeout=timeout, base_options=base_options, on_step=on_step)
         finally:
             ws.cleanup()
 

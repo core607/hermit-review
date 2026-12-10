@@ -124,12 +124,12 @@ def sweep_stale(base_dir: str | None = None, max_age_hours: float = 6) -> int:
         try:
             marker = root / _WORKSPACE_MARKER
             owner = root.lstat()
-            marker_info = marker.lstat()
-            if not stat.S_ISDIR(owner.st_mode) or not stat.S_ISREG(marker_info.st_mode):
+            if not stat.S_ISDIR(owner.st_mode):
                 continue
             if hasattr(os, "getuid") and owner.st_uid != os.getuid():
                 continue
-            if marker_info.st_mtime >= cutoff:
+            marker_info = marker.lstat()
+            if not stat.S_ISREG(marker_info.st_mode) or marker_info.st_mtime >= cutoff:
                 continue
             with marker.open("r+b") as lease:
                 try:

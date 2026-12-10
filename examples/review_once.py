@@ -31,6 +31,8 @@ async def main() -> None:
                                         trusted_git_origin=os.getenv("GIT_TRUSTED_ORIGIN"))
     print(f"\n用时 {outcome.duration_s}s，调用工具 {outcome.tool_calls} 次\n")
     print(outcome.markdown)
+    if outcome.review is None:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

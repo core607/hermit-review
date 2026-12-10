@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import json
 import logging
 import os
 import time
+from collections.abc import Awaitable
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
@@ -44,7 +46,8 @@ class AgentRun:
         return [s for s in self.steps if s["kind"] == "tool_call"]
 
 
-StepCallback = Callable[[dict[str, Any]], None]
+StepCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
+DenyCallback = Callable[[str, dict[str, Any], str], Awaitable[None] | None]
 
 
 def _short(text: str, limit: int) -> str:
@@ -78,17 +81,19 @@ def _validated_path(root: Path, value: object) -> Path:
     return target
 
 
-def make_path_guard(root: Path, on_deny: Callable[[str, dict, str], None] | None = None):
+def make_path_guard(root: Path, on_deny: DenyCallback | None = None):
     root = root.resolve()
 
-    def deny(tool_name: str, tool_input: dict, reason: str):
+    async def deny(tool_name: str, tool_input: dict, reason: str):
         if on_deny:
-            on_deny(tool_name, tool_input, reason)
+            callback = on_deny(tool_name, tool_input, reason)
+            if inspect.isawaitable(callback):
+                await callback
         return PermissionResultDeny(message=reason)
 
     async def guard(tool_name: str, tool_input: dict[str, Any], _options: Any):
         if tool_name not in READ_ONLY_TOOLS:
-            return deny(tool_name, tool_input, f"评审时不允许使用 {tool_name}")
+            return await deny(tool_name, tool_input, f"评审时不允许使用 {tool_name}")
         updated = dict(tool_input)
         for key in PATH_KEYS:
             value = tool_input.get(key)
@@ -97,7 +102,7 @@ def make_path_guard(root: Path, on_deny: Callable[[str, dict, str], None] | None
             try:
                 updated[key] = _validated_path(root, value).as_posix()
             except (ValueError, OSError, RuntimeError):
-                return deny(tool_name, tool_input, "只接受仓库内的普通路径")
+                return await deny(tool_name, tool_input, "只接受仓库内的普通路径")
         if tool_name == "Glob":
             pattern = tool_input.get("pattern")
             # Keep shell-style basics only; fallback glob engines can interpret
@@ -105,7 +110,7 @@ def make_path_guard(root: Path, on_deny: Callable[[str, dict, str], None] | None
             if (not isinstance(pattern, str) or pattern.startswith(("/", "@", "~"))
                     or any(char in pattern for char in "\\:{}")
                     or ".." in pattern.split("/")):
-                return deny(tool_name, tool_input, "Glob 只接受仓库内的相对匹配模式")
+                return await deny(tool_name, tool_input, "Glob 只接受仓库内的相对匹配模式")
         return PermissionResultAllow(updated_input=updated)
 
     return guard
@@ -135,26 +140,28 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
     """跑完整个 agent 循环，返回最终答案。超时抛 asyncio.TimeoutError。
 
     base_options 会被复制一份再改，调用方传进来的对象不受影响，可以放心复用。
-    on_step 每产生一步就回调一次（比如推给前端实时展示），参数和 AgentRun.steps 里的元素一样。
+    on_step 支持同步或异步回调，参数和 AgentRun.steps 里的元素一样。
     """
     run = AgentRun(text="")
     started = time.monotonic()
     turn = 0
     tool_names: dict[str, str] = {}
 
-    def record(kind: str, **data: Any) -> None:
+    async def record(kind: str, **data: Any) -> None:
         step = {"kind": kind, "turn": turn, "t": round(time.monotonic() - started, 2), **data}
         run.steps.append(step)
         if on_step:
             try:
-                on_step(step)
+                callback = on_step(step)
+                if inspect.isawaitable(callback):
+                    await callback
             except Exception:
                 log.exception("on_step 回调出错")
 
-    def on_deny(tool_name: str, tool_input: dict, reason: str) -> None:
+    async def on_deny(tool_name: str, tool_input: dict, reason: str) -> None:
         log.warning("[第%d步] 拒绝 %s %s：%s", turn, tool_name,
                     json.dumps(tool_input, ensure_ascii=False)[:300], reason)
-        record("denied", tool=tool_name, input=tool_input, reason=reason)
+        await record("denied", tool=tool_name, input=tool_input, reason=reason)
 
     guard = make_path_guard(workdir, on_deny)
 
@@ -166,7 +173,9 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
                 "permissionDecisionReason": decision.message,
             }}
-        return {}
+        return {"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "updatedInput": decision.updated_input,
+        }}
 
     base_options = base_options or CodeBuddyAgentOptions()
     env = dict(base_options.env)
@@ -210,15 +219,15 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                     texts = []
                     for block in message.content:
                         if isinstance(block, ThinkingBlock) and block.thinking.strip():
-                            record("thinking", text=block.thinking)
+                            await record("thinking", text=block.thinking)
                         elif isinstance(block, TextBlock) and block.text.strip():
                             texts.append(block.text)
-                            record("text", text=block.text)
+                            await record("text", text=block.text)
                         elif isinstance(block, ToolUseBlock):
                             tool_names[block.id] = block.name
                             log.info("[第%d步] 调用 %s %s", turn, block.name,
                                      json.dumps(block.input, ensure_ascii=False)[:200])
-                            record("tool_call", id=block.id, tool=block.name, input=block.input)
+                            await record("tool_call", id=block.id, tool=block.name, input=block.input)
                     if any(isinstance(block, ToolUseBlock) for block in message.content):
                         last_text = ""
                     elif texts:
@@ -226,21 +235,21 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                     if message.error:
                         run.is_error = True
                         log.warning("[第%d步] 模型返回错误", turn)
-                        record("error", error="assistant_error")
+                        await record("error", error="assistant_error")
                 elif isinstance(message, UserMessage) and isinstance(message.content, list):
                     for block in message.content:
                         if isinstance(block, ToolResultBlock):
                             name = tool_names.get(block.tool_use_id, "?")
                             body = _result_text(block.content)
                             lines = body.count("\n") + 1 if body else 0
-                            record("tool_result", id=block.tool_use_id, tool=name,
-                                   is_error=bool(block.is_error), chars=len(body), lines=lines,
-                                   preview=_short(body, TRACE_RESULT_PREVIEW))
+                            await record("tool_result", id=block.tool_use_id, tool=name,
+                                         is_error=bool(block.is_error), chars=len(body), lines=lines,
+                                         preview=_short(body, TRACE_RESULT_PREVIEW))
                 elif isinstance(message, SystemMessage):
                     log.debug("系统消息 %s", message.subtype)
                 elif isinstance(message, ErrorMessage):
                     run.is_error = True
-                    record("error", error="stream_error")
+                    await record("error", error="stream_error")
                     break
                 elif isinstance(message, ResultMessage):
                     finished = True
@@ -258,7 +267,7 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
     except CodeBuddySDKError as exc:
         run.is_error = True
         log.warning("SDK 评审失败：%s", type(exc).__name__)
-        record("error", error=type(exc).__name__)
+        await record("error", error=type(exc).__name__)
     except asyncio.TimeoutError:
         log.error("agent 超时（%ss），已进行 %d 步、调用工具 %d 次",
                   timeout, turn, len(run.tool_calls))
@@ -270,7 +279,7 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
     if not run.text and not run.is_error:
         run.text = last_text
     run.duration_s = round(time.monotonic() - started, 2)
-    record("result", text=run.text, is_error=run.is_error)
+    await record("result", text=run.text, is_error=run.is_error)
     log.info("agent 结束：%.1fs，%s 轮，调用工具 %d 次，拒绝 %d 次，出错=%s，用量=%s",
              run.duration_s, run.num_turns, len(run.tool_calls),
              sum(1 for s in run.steps if s["kind"] == "denied"), run.is_error, run.usage)
