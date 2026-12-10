@@ -10,6 +10,8 @@ TODO：
 
 from __future__ import annotations
 
+from typing import Mapping
+
 from .base import PullRequest
 
 
@@ -19,7 +21,8 @@ class GiteePlatform:
         self.token = token
         self.webhook_secret = webhook_secret
 
-    def parse_event(self, payload: dict, headers: dict[str, str]) -> PullRequest | None:
+    def parse_event(self, payload: dict, headers: Mapping[str, str], *,
+                    raw_body: bytes | None = None) -> PullRequest | None:
         raise NotImplementedError
 
     async def post_comment(self, pr: PullRequest, body: str) -> None:

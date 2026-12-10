@@ -24,16 +24,17 @@ class ReviewOutcome:
     head_sha: str
     review: Review | None
     markdown: str
-    raw_text: str
+    raw_text: str = field(repr=False)
     tool_calls: int
     duration_s: float = 0.0
-    steps: list[dict[str, Any]] = field(default_factory=list)   # 模型每一步，见 agent.AgentRun.steps
+    steps: list[dict[str, Any]] = field(default_factory=list, repr=False)  # 仅供诊断，勿直接发布
 
 
 async def review_pull_request(pr: PullRequest, *, git_username: str | None = None,
                               git_token: str | None = None, model: str | None = None,
                               prompt_template: str = DEFAULT_PROMPT, max_turns: int = 30,
                               timeout: float = 900, work_dir: str | None = None,
+                              git_timeout: float = 300,
                               allow_protocols: str = DEFAULT_PROTOCOLS, trusted_git_origin: str | None = None,
                               on_step=None, review_id: str | None = None) -> ReviewOutcome:
     """review_id：日志里的评审 ID。在 ReviewQueue 里跑时已经带上了，不用传；单独调用时不传会自动生成。"""
@@ -47,7 +48,9 @@ async def review_pull_request(pr: PullRequest, *, git_username: str | None = Non
         log.info("开始评审 %s：%s -> %s", pr.key, pr.source_branch, pr.target_branch)
         ws = await checkout(pr.repo_url, pr.source_branch, pr.target_branch, head_sha=pr.head_sha,
                             username=git_username, token=git_token, base_dir=work_dir,
-                            allow_protocols=allow_protocols, trusted_git_origin=trusted_git_origin)
+                            allow_protocols=allow_protocols, trusted_git_origin=trusted_git_origin,
+                            source_repo_url=pr.source_repo_url, source_ref=pr.source_ref,
+                            git_timeout=git_timeout)
         try:
             # CLI 会预处理用户消息；只有工具结果可以包含不可信的 diff。
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=ws.path,

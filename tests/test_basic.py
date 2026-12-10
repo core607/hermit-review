@@ -2,12 +2,14 @@
 
 import asyncio
 import io
+import json
 import logging
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
 from pathlib import Path
 
@@ -17,7 +19,7 @@ from hermit_review.logs import LOG_FORMAT, ReviewContextFilter  # noqa: E402
 from hermit_review.prompt import build_prompt  # noqa: E402
 from hermit_review.result import MAX_COMMENT_CHARS, Finding, Review, parse_review, render_markdown  # noqa: E402
 from hermit_review.review_queue import Job, ReviewQueue  # noqa: E402
-from hermit_review.workspace import WORKSPACE_PREFIX, _WORKSPACE_MARKER, GitError, checkout, sweep_stale  # noqa: E402
+from hermit_review.workspace import WORKSPACE_PREFIX, _MARKER_CONTENT, _WORKSPACE_MARKER, GitError, checkout, sweep_stale  # noqa: E402
 
 try:
     import codebuddy_agent_sdk  # noqa: F401
@@ -57,6 +59,22 @@ class ResultTest(unittest.TestCase):
         for text in ('{}', '{"error": "failure"}', '{"findings": false}', '{"findings": [{}]}'):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 parse_review(text)
+
+    def test_wrapping_and_null_fields_preserve_suggestion(self):
+        fence = chr(96) * 3
+        suggestion = f"{fence}py\nprint('good')\n{fence}"
+        value = {"summary": None, "findings": [
+            {"file": None, "line": True, "title": "issue", "detail": None, "suggestion": suggestion},
+        ]}
+        for wrapper in ("{}", "说明 {{a: 1}}；评审：{}",
+                        "说明\n" + fence + "json\n{}\n" + fence):
+            with self.subTest(wrapper=wrapper):
+                review = parse_review(wrapper.format(json.dumps(value)))
+                self.assertIsNone(review.findings[0].line)
+                body = render_markdown(review)
+                self.assertIn(suggestion, body)
+                self.assertNotIn("None", body)
+                self.assertNotIn("位置：", body)
 
     def test_mentions_and_length(self):
         review = Review(summary="@all 注意", findings=[
@@ -188,6 +206,30 @@ class QueueTest(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_stop_after_handler_swallows_cancellation(self):
+        async def scenario():
+            started = asyncio.Event()
+
+            async def handler(job):
+                started.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0)
+
+            q = ReviewQueue(handler, capacity=1)
+            self.assertTrue(q.submit(Job("r#1", "a", None)))
+            q.start()
+            await started.wait()
+            with self.assertRaises(asyncio.QueueFull):
+                q.submit(Job("r#2", "b", None))
+            await q.stop()
+            await q.join()
+            with self.assertRaises(RuntimeError):
+                q.submit(Job("r#3", "c", None))
+
+        asyncio.run(asyncio.wait_for(scenario(), 2))
+
     def test_logs_carry_review_id(self):
         stream = io.StringIO()
         handler = logging.StreamHandler(stream)
@@ -280,6 +322,32 @@ class WorkspaceTest(unittest.TestCase):
             finally:
                 ws.cleanup()
 
+    def test_checkout_fork_and_target_hosted_pr_ref(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            url, _ = make_repo(tmp)
+            origin = Path(tmp, "repo.git")
+            fork = Path(tmp, "fork.git")
+            git("clone", "-q", "--bare", str(origin), str(fork), cwd=tmp)
+            git("update-ref", "refs/pull/1/head", "refs/heads/feature", cwd=origin)
+            git("update-ref", "-d", "refs/heads/feature", cwd=origin)
+            for source in ({"source_repo_url": fork.as_uri()}, {"source_ref": "refs/pull/1/head"}):
+                with self.subTest(source=source):
+                    ws = asyncio.run(checkout(url, "feature", "master", allow_protocols="file", **source))
+                    try:
+                        self.assertIn("+three", ws.diff)
+                    finally:
+                        ws.cleanup()
+
+    def test_orphan_source_reports_missing_merge_base(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            url, _ = make_repo(tmp)
+            src = Path(tmp, "src")
+            git("checkout", "--orphan", "unrelated", cwd=src)
+            git("commit", "-qm", "unrelated root", cwd=src)
+            git("push", "-q", url, "unrelated", cwd=src)
+            with self.assertRaisesRegex(GitError, "没有共同祖先"):
+                asyncio.run(checkout(url, "unrelated", "master", allow_protocols="file"))
+
     def test_rejects_bad_input(self):
         with tempfile.TemporaryDirectory() as tmp:
             url, _ = make_repo(tmp)
@@ -288,23 +356,25 @@ class WorkspaceTest(unittest.TestCase):
             with self.assertRaises(GitError):           # 分支名像参数
                 asyncio.run(checkout(url, "--upload-pack=touch x", "master",
                                      allow_protocols="file", base_dir=tmp))
+            with self.assertRaisesRegex(GitError, "完整的提交 ID"):
+                asyncio.run(checkout(url, "feature", "master", head_sha="HEAD", allow_protocols="file"))
             self.assertEqual(list(Path(tmp).glob(WORKSPACE_PREFIX + "*")), [])  # 失败也不留目录
 
     def test_sweep_stale(self):
         with tempfile.TemporaryDirectory() as tmp:
             old = Path(tmp, WORKSPACE_PREFIX + "old")
             old.mkdir()
-            (old / _WORKSPACE_MARKER).touch()
-            os.utime(old / _WORKSPACE_MARKER, (0, 0))
+            (old / _WORKSPACE_MARKER).write_bytes(_MARKER_CONTENT)
             fresh = Path(tmp, WORKSPACE_PREFIX + "fresh")
             fresh.mkdir()
-            (fresh / _WORKSPACE_MARKER).touch()
+            (fresh / _WORKSPACE_MARKER).write_bytes(_MARKER_CONTENT)
             other = Path(tmp, WORKSPACE_PREFIX + "keep-me")
             other.mkdir()
             os.utime(other, (0, 0))
             url, _ = make_repo(tmp)
             active = asyncio.run(checkout(url, "feature", "master", base_dir=tmp, allow_protocols="file"))
             try:
+                os.utime(old / _WORKSPACE_MARKER, (0, 0))
                 os.utime(active.path.parent / _WORKSPACE_MARKER, (0, 0))
                 self.assertEqual(sweep_stale(tmp, max_age_hours=1), 1)
                 self.assertFalse(old.exists())
@@ -363,17 +433,52 @@ class AgentTest(unittest.TestCase):
 
         async def scenario(workdir):
             for terminal in ([], [ErrorMessage(error="test failure")]):
-                async def messages(**_):
+                async def messages():
                     yield AssistantMessage(content=[TextBlock(text='{"findings": []}')], model="test")
                     for message in terminal:
                         yield message
 
-                with patch("hermit_review.agent.query", messages):
+                @asynccontextmanager
+                async def stream(*_):
+                    yield messages()
+
+                with patch("hermit_review.agent._review_messages", stream):
                     run = await run_review(workdir, "review test")
                 self.assertTrue(run.is_error)
 
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(Path(tmp)))
+
+    def test_transport_closes_when_sdk_startup_is_cancelled(self):
+        from hermit_review.agent import run_review
+        from codebuddy_agent_sdk import CodeBuddyAgentOptions
+
+        async def scenario(workdir):
+            transport = type("Transport", (), {"close": AsyncMock()})()
+            ready = asyncio.Event()
+
+            async def start(_prompt):
+                ready.set()
+                await asyncio.Future()
+
+            client = type("Client", (), {"connect": staticmethod(start), "disconnect": AsyncMock()})()
+            with patch("hermit_review.agent.SubprocessTransport", return_value=transport) as make_transport, \
+                    patch("hermit_review.agent.CodeBuddySDKClient", return_value=client), \
+                    patch.dict(os.environ, {"GIT_TOKEN": "example-test-token"}):
+                task = asyncio.create_task(run_review(workdir, "review test", base_options=CodeBuddyAgentOptions()))
+                await ready.wait()
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            client.disconnect.assert_awaited_once()
+            transport.close.assert_awaited_once()
+            opts = make_transport.call_args.kwargs["options"]
+            self.assertEqual(opts.env["GIT_TOKEN"], "")
+            self.assertEqual(opts.setting_sources, [])
+            self.assertIn("PreToolUse", opts.hooks)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(asyncio.wait_for(scenario(Path(tmp)), 2))
 
     def test_pipeline_keeps_patch_out_of_prompt_and_does_not_publish_failures(self):
         from hermit_review.agent import AgentRun

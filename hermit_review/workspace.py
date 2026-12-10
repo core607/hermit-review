@@ -7,6 +7,7 @@ import base64
 import codecs
 import logging
 import os
+import re
 import shutil
 import signal
 import stat
@@ -16,6 +17,7 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import urlsplit
 
 log = logging.getLogger(__name__)
@@ -24,6 +26,8 @@ DIFF_CHAR_LIMIT = 200_000
 MANIFEST_CHAR_LIMIT = 50_000
 WORKSPACE_PREFIX = "hermit-review-"
 _WORKSPACE_MARKER = ".hermit-review-lease"
+_MARKER_CONTENT = b"hermit-review workspace v1\n"
+_LAST_SWEEP: dict[Path, float] = {}
 _AGENT_FILES = frozenset(
     {".codebuddy", "codebuddy.md", "codebuddy.mdc", "agents.md", "agents.mdc", "codebuddy.local.md"}
 )
@@ -31,7 +35,9 @@ DEFAULT_PROTOCOLS = "https:http:ssh"
 
 
 class GitError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, returncode: int | None = None):
+        super().__init__(message)
+        self.returncode = returncode
 
 
 @dataclass
@@ -43,7 +49,7 @@ class Workspace:
     diff_truncated: bool
     changed_files: str = ""
     manifest_truncated: bool = False
-    _lease: object | None = field(default=None, repr=False, compare=False)
+    _lease: BinaryIO | None = field(default=None, repr=False, compare=False)
 
     def cleanup(self) -> None:
         if self._lease is None:
@@ -51,7 +57,8 @@ class Workspace:
             return
         lease = self._lease
         self._lease = None
-        _remove_workspace(self.path.parent, lease)
+        with suppress(FileNotFoundError):
+            _remove_workspace(self.path.parent, lease)
 
 
 def _make_writable_and_retry(func, path, exc):
@@ -66,7 +73,13 @@ def remove_tree(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink(missing_ok=True)
     elif path.exists():
-        if os.name != "nt":
+        if os.name == "nt":
+            callbacks = {"onexc" if sys.version_info >= (3, 12) else "onerror": _make_writable_and_retry}
+            shutil.rmtree(path, **callbacks)
+            return
+        try:
+            shutil.rmtree(path)
+        except PermissionError:
             # Deleting entries needs write permission on their parent directories.
             path.chmod(path.stat().st_mode | stat.S_IRWXU)
             for directory, children, _ in os.walk(path, onerror=_raise_os_error):
@@ -75,16 +88,13 @@ def remove_tree(path: Path) -> None:
                     if not child_path.is_symlink():
                         child_path.chmod(child_path.stat().st_mode | stat.S_IRWXU)
             shutil.rmtree(path)
-        else:
-            callbacks = {"onexc" if sys.version_info >= (3, 12) else "onerror": _make_writable_and_retry}
-            shutil.rmtree(path, **callbacks)
 
 
 def _raise_os_error(error: OSError) -> None:
     raise error
 
 
-def _lock_lease(lease) -> None:
+def _lock_lease(lease: BinaryIO) -> None:
     if os.name == "nt":
         import msvcrt
 
@@ -95,7 +105,7 @@ def _lock_lease(lease) -> None:
         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def _remove_workspace(root: Path, lease) -> None:
+def _remove_workspace(root: Path, lease: BinaryIO) -> None:
     try:
         remove_tree(root / "repo")
         # A held marker protects the repository during traversal. Windows needs
@@ -113,14 +123,20 @@ def sweep_stale(base_dir: str | None = None, max_age_hours: float = 6) -> int:
     for root in Path(base_dir or tempfile.gettempdir()).glob(f"{WORKSPACE_PREFIX}*"):
         try:
             marker = root / _WORKSPACE_MARKER
-            if root.is_symlink() or marker.is_symlink():
+            owner = root.lstat()
+            marker_info = marker.lstat()
+            if not stat.S_ISDIR(owner.st_mode) or not stat.S_ISREG(marker_info.st_mode):
                 continue
-            if marker.stat().st_mtime >= cutoff:
+            if hasattr(os, "getuid") and owner.st_uid != os.getuid():
+                continue
+            if marker_info.st_mtime >= cutoff:
                 continue
             with marker.open("r+b") as lease:
                 try:
                     _lock_lease(lease)
                 except OSError:
+                    continue
+                if lease.read(len(_MARKER_CONTENT) + 1) != _MARKER_CONTENT:
                     continue
                 _remove_workspace(root, lease)
             removed += 1
@@ -207,7 +223,7 @@ async def _kill_git(proc: asyncio.subprocess.Process) -> None:
     with suppress(ProcessLookupError):
         if os.name != "nt":
             os.killpg(proc.pid, signal.SIGKILL)
-        else:
+        elif proc.returncode is None:
             # Git for Windows can launch helpers of its own; terminate its tree.
             killer = await asyncio.create_subprocess_exec(
                 "taskkill", "/PID", str(proc.pid), "/T", "/F",
@@ -256,7 +272,7 @@ async def _git_output(*args: str, cwd: Path | None = None, env: dict[str, str],
         raise
     if proc.returncode != 0:
         detail = err.strip()[:500] if err.strip() else f"退出码 {proc.returncode}"
-        raise GitError(f"git {args[0]} 失败：{detail}")
+        raise GitError(f"git {args[0]} 失败：{detail}", returncode=proc.returncode)
     return out
 
 
@@ -267,16 +283,24 @@ async def _git(*args: str, cwd: Path | None = None, env: dict[str, str], timeout
     return output
 
 
-def _check_ref(name: str, what: str) -> None:
-    if not name or name.startswith("-"):
-        raise GitError(f"{what}不合法：{name!r}")
-
-
-async def _has_commit(sha: str, cwd: Path, env: dict[str, str]) -> bool:
+async def _check_ref(ref: str, env: dict[str, str], timeout: float) -> None:
+    if not ref.startswith("refs/"):
+        raise GitError("源引用必须是完整的 refs/... 引用")
     try:
-        await _git("cat-file", "-e", f"{sha}^{{commit}}", cwd=cwd, env=env)
-        return True
-    except GitError:
+        await _git("check-ref-format", ref, env=env, timeout=timeout)
+    except GitError as exc:
+        if exc.returncode is None:
+            raise
+        raise GitError("无效的 Git 引用") from None
+
+
+async def _has_commit(sha: str, cwd: Path, env: dict[str, str], timeout: float) -> bool:
+    try:
+        # Require the supplied object ID itself to refer to a commit, not a tag.
+        return (await _git("cat-file", "-t", sha, cwd=cwd, env=env, timeout=timeout)).strip() == "commit"
+    except GitError as exc:
+        if exc.returncode is None:
+            raise
         return False
 
 
@@ -296,15 +320,31 @@ async def checkout(repo_url: str, source_branch: str, target_branch: str, *,
                    head_sha: str | None = None, username: str | None = None,
                    token: str | None = None, base_dir: str | None = None,
                    allow_protocols: str = DEFAULT_PROTOCOLS,
-                   trusted_git_origin: str | None = None) -> Workspace:
+                   trusted_git_origin: str | None = None, source_repo_url: str | None = None,
+                   source_ref: str | None = None, git_timeout: float = 300) -> Workspace:
     """拉取提交、计算有界 diff；调用方完成评审后要 cleanup()。"""
-    _check_ref(source_branch, "源分支")
-    _check_ref(target_branch, "目标分支")
-    if head_sha:
-        _check_ref(head_sha, "提交")
+    if not source_branch or source_branch.startswith("-") or not target_branch or target_branch.startswith("-"):
+        raise GitError("源分支或目标分支不合法")
+    if head_sha is not None:
+        if not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})", head_sha):
+            raise GitError("head_sha 必须是完整的提交 ID")
+        head_sha = head_sha.lower()
+    if git_timeout <= 0:
+        raise ValueError("git_timeout 必须为正")
+    local_env = _git_env("")
+    source_ref = source_ref or f"refs/heads/{source_branch}"
+    await _check_ref(source_ref, local_env, git_timeout)
+    await _check_ref(f"refs/heads/{target_branch}", local_env, git_timeout)
     origin = _authorized_origin(repo_url, allow_protocols, token, trusted_git_origin)
+    source_url = source_repo_url or repo_url
+    _validate_url(source_url, allow_protocols)
     started = time.monotonic()
-    root = Path(tempfile.mkdtemp(prefix=WORKSPACE_PREFIX, dir=base_dir))
+    parent = Path(base_dir or tempfile.gettempdir()).resolve()
+    if started - _LAST_SWEEP.get(parent, float("-inf")) >= 3600:
+        # Reclaim leftovers during long-lived workers too, outside the event loop.
+        _LAST_SWEEP[parent] = started
+        await asyncio.to_thread(sweep_stale, str(parent))
+    root = Path(tempfile.mkdtemp(prefix=WORKSPACE_PREFIX, dir=parent))
     path = root / "repo"
     try:
         lease = (root / _WORKSPACE_MARKER).open("x+b")
@@ -312,30 +352,48 @@ async def checkout(repo_url: str, source_branch: str, target_branch: str, *,
         root.rmdir()
         raise
     try:
-        lease.write(b"1")
+        lease.write(_MARKER_CONTENT)
         lease.flush()
         lease.seek(0)
         _lock_lease(lease)
-        fetch_env = _git_env(allow_protocols, origin, username, token)
-        local_env = _git_env("")
+        target_env = _git_env(allow_protocols, origin, username, token)
+        # A fork never receives the target repository's credentials. Private
+        # forks can be fetched via a PR ref exposed by the target platform.
+        source_env = target_env if source_url == repo_url else _git_env(allow_protocols)
         log.info("拉取代码：%s %s -> %s 到 %s", source_branch, target_branch,
-                 head_sha[:12] if head_sha else "HEAD", path)
-        # Fetch complete objects before running checkout/diff without networking
-        # or credentials. Ignore global filters and skip hooks/templates.
+                 head_sha[:12] if head_sha else "该分支最新提交", path)
         await _git("clone", "--single-branch", "--no-tags", "--no-checkout", "--template=",
-                   "-c", "core.symlinks=false", "--branch", source_branch,
-                   "--end-of-options", repo_url, str(path), env=fetch_env)
-        await _git("fetch", "--no-tags", "origin", "--end-of-options",
-                   f"refs/heads/{target_branch}:refs/hermit/base", cwd=path, env=fetch_env)
-        if head_sha and not await _has_commit(head_sha, path, local_env):
-            await _git("fetch", "--no-tags", "origin", "--end-of-options", head_sha, cwd=path, env=fetch_env)
-        await _git("checkout", "--quiet", "--detach", head_sha or "HEAD", "--", cwd=path, env=local_env)
-        head = (await _git("rev-parse", "HEAD", cwd=path, env=local_env)).strip()
-        base = (await _git("merge-base", "HEAD", "refs/hermit/base", cwd=path, env=local_env)).strip()
+                   "-c", "core.symlinks=false", "--branch", target_branch,
+                   "--end-of-options", repo_url, str(path), env=target_env, timeout=git_timeout)
+        if not head_sha or not await _has_commit(head_sha, path, local_env, git_timeout):
+            refspec = f"{source_ref}:refs/hermit/head"
+            try:
+                await _git("fetch", "--no-tags", "--end-of-options", source_url, refspec,
+                           cwd=path, env=source_env, timeout=git_timeout)
+            except GitError as exc:
+                if not head_sha or exc.returncode is None:
+                    raise
+            if head_sha and not await _has_commit(head_sha, path, local_env, git_timeout):
+                await _git("fetch", "--no-tags", "--end-of-options", source_url, head_sha,
+                           cwd=path, env=source_env, timeout=git_timeout)
+                if not await _has_commit(head_sha, path, local_env, git_timeout):
+                    raise GitError("head_sha 指向的对象不是提交")
+
+        local = {"cwd": path, "env": local_env, "timeout": git_timeout}
+        await _git("checkout", "--quiet", "--detach", head_sha or "refs/hermit/head", "--", **local)
+        head = (await _git("rev-parse", "HEAD", **local)).strip()
+        if head_sha is not None and head != head_sha:
+            raise GitError("实际检出的提交与 head_sha 不一致")
+        try:
+            base = (await _git("merge-base", head, f"refs/remotes/origin/{target_branch}", **local)).strip()
+        except GitError as exc:
+            if exc.returncode == 1:
+                raise GitError("源提交和目标分支没有共同祖先") from None
+            raise
         diff_args = ("--no-ext-diff", "--no-textconv", f"{base}..{head}", "--")
-        diff, truncated = await _git_output("diff", *diff_args, cwd=path, env=local_env, limit=DIFF_CHAR_LIMIT)
+        diff, truncated = await _git_output("diff", *diff_args, limit=DIFF_CHAR_LIMIT, **local)
         manifest, manifest_truncated = await _git_output("diff", "--name-status", *diff_args,
-                                                        cwd=path, env=local_env, limit=MANIFEST_CHAR_LIMIT)
+                                                        limit=MANIFEST_CHAR_LIMIT, **local)
         if manifest_truncated:
             manifest = manifest.rpartition("\n")[0]
         _remove_agent_files(path)

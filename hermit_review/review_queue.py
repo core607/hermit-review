@@ -82,7 +82,7 @@ class ReviewQueue:
         elif key in self._seen or (current and current.head_sha == job.head_sha):
             return False
 
-        if current is None and len(self._pending) >= self._capacity:
+        if current is None and len(self._running) + self._queue.qsize() >= self._capacity:
             raise asyncio.QueueFull
         if job.sequence is not None:
             self._remember(self._sequences, pr, (job.sequence, job.head_sha, False))

@@ -8,35 +8,36 @@ import json
 import logging
 import os
 import time
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
-from codebuddy_agent_sdk import (AssistantMessage, CodeBuddyAgentOptions, ErrorMessage, HookMatcher, PermissionResultAllow,
-                                 PermissionResultDeny, ResultMessage, SystemMessage, TextBlock,
-                                 ThinkingBlock, ToolResultBlock, ToolUseBlock, UserMessage, query)
+from codebuddy_agent_sdk import (
+    AssistantMessage, CodeBuddyAgentOptions, CodeBuddySDKClient, CodeBuddySDKError,
+    ErrorMessage, HookMatcher, PermissionResultAllow, PermissionResultDeny, ResultMessage,
+    SystemMessage, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock, UserMessage,
+)
+from codebuddy_agent_sdk.transport import SubprocessTransport
 
 log = logging.getLogger(__name__)
-cli_log = logging.getLogger(__name__ + ".cli")
 
 READ_ONLY_TOOLS = ["Read", "Grep", "Glob"]
 DENIED_TOOLS = ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit",
                 "WebFetch", "WebSearch", "Task", "Agent"]
 PATH_KEYS = ("file_path", "path", "notebook_path")
-LOG_TEXT_LIMIT = 2000      # 模型的话在日志里最多显示多少字
-LOG_RESULT_PREVIEW = 300   # 工具结果在 INFO 日志里预览多少字（完整内容在 DEBUG）
+TRACE_RESULT_PREVIEW = 300  # 存在诊断步骤中，不写入日志
 
 
 @dataclass
 class AgentRun:
-    text: str
+    text: str = field(repr=False)
     num_turns: int | None = None
     is_error: bool = False
     duration_s: float = 0.0
     usage: Any = None
     cost_usd: float | None = None
-    steps: list[dict[str, Any]] = field(default_factory=list)
+    steps: list[dict[str, Any]] = field(default_factory=list, repr=False)
 
     @property
     def tool_calls(self) -> list[dict[str, Any]]:
@@ -110,6 +111,23 @@ def make_path_guard(root: Path, on_deny: Callable[[str, dict, str], None] | None
     return guard
 
 
+@asynccontextmanager
+async def _review_messages(prompt: str, options: CodeBuddyAgentOptions):
+    # SDK query() doesn't own a finally during connection/startup. Keep an
+    # explicit reference to the transport, in the task that opened its scopes.
+    transport = SubprocessTransport(options=options, prompt=prompt)
+    client = CodeBuddySDKClient(options=options, transport=transport)
+    try:
+        await client.connect(prompt)
+        async with aclosing(client.receive_response()) as messages:
+            yield messages
+    finally:
+        try:
+            await client.disconnect()
+        finally:
+            await transport.close()
+
+
 async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                      max_turns: int = 30, timeout: float = 900,
                      base_options: CodeBuddyAgentOptions | None = None,
@@ -155,7 +173,8 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
     for key in os.environ.keys() | env.keys():
         if key.upper() in {"GIT_TOKEN", "GIT_USERNAME", "GIT_CONFIG_PARAMETERS"} or key.upper().startswith("GIT_CONFIG_"):
             env[key] = ""
-    env.update(CODEBUDDY_DISABLE_SYSTEM_REMINDER_MD="1", CODEBUDDY_DISABLE_AUTO_MEMORY="1")
+    env.update(CODEBUDDY_DISABLE_SYSTEM_REMINDER_MD="1", CODEBUDDY_DISABLE_AUTO_MEMORY="1",
+               CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS="1")
     options = dataclasses.replace(
         base_options,
         cwd=str(workdir),
@@ -172,7 +191,7 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
         mcp_servers={},
         env=env,
         extra_args={**base_options.extra_args, "strict-mcp-config": None, "no-plugin-management": None},
-        stderr=lambda line: cli_log.debug("%s", line.rstrip()),
+        stderr=None,
     )
     if model:
         options = dataclasses.replace(options, model=model)
@@ -184,19 +203,16 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
 
     async def consume():
         nonlocal last_text, turn, finished
-        # aclosing：被取消或超时时立刻关闭生成器，SDK 会在它的 finally 里结束 CLI 子进程
-        async with aclosing(query(prompt=prompt, options=options)) as messages:
+        async with _review_messages(prompt, options) as messages:
             async for message in messages:
                 if isinstance(message, AssistantMessage):
                     turn += 1
                     texts = []
                     for block in message.content:
                         if isinstance(block, ThinkingBlock) and block.thinking.strip():
-                            log.debug("[第%d步] 思考：%s", turn, _short(block.thinking, LOG_TEXT_LIMIT))
                             record("thinking", text=block.thinking)
                         elif isinstance(block, TextBlock) and block.text.strip():
                             texts.append(block.text)
-                            log.debug("[第%d步] 模型：%s", turn, _short(block.text, LOG_TEXT_LIMIT))
                             record("text", text=block.text)
                         elif isinstance(block, ToolUseBlock):
                             tool_names[block.id] = block.name
@@ -217,16 +233,11 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                             name = tool_names.get(block.tool_use_id, "?")
                             body = _result_text(block.content)
                             lines = body.count("\n") + 1 if body else 0
-                            log.debug("[第%d步] 结果 %s%s：%d 行 %d 字 | %s", turn, name,
-                                     "（出错）" if block.is_error else "", lines, len(body),
-                                     _short(body, LOG_RESULT_PREVIEW).replace("\n", "⏎"))
-                            log.debug("[第%d步] 结果 %s 全文：\n%s", turn, name, body)
                             record("tool_result", id=block.tool_use_id, tool=name,
                                    is_error=bool(block.is_error), chars=len(body), lines=lines,
-                                   preview=_short(body, LOG_RESULT_PREVIEW))
+                                   preview=_short(body, TRACE_RESULT_PREVIEW))
                 elif isinstance(message, SystemMessage):
-                    log.debug("系统消息 %s %s", message.subtype,
-                              json.dumps(message.data, ensure_ascii=False, default=str)[:500])
+                    log.debug("系统消息 %s", message.subtype)
                 elif isinstance(message, ErrorMessage):
                     run.is_error = True
                     record("error", error="stream_error")
@@ -244,6 +255,10 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
 
     try:
         await asyncio.wait_for(consume(), timeout)
+    except CodeBuddySDKError as exc:
+        run.is_error = True
+        log.warning("SDK 评审失败：%s", type(exc).__name__)
+        record("error", error=type(exc).__name__)
     except asyncio.TimeoutError:
         log.error("agent 超时（%ss），已进行 %d 步、调用工具 %d 次",
                   timeout, turn, len(run.tool_calls))
@@ -259,5 +274,4 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
     log.info("agent 结束：%.1fs，%s 轮，调用工具 %d 次，拒绝 %d 次，出错=%s，用量=%s",
              run.duration_s, run.num_turns, len(run.tool_calls),
              sum(1 for s in run.steps if s["kind"] == "denied"), run.is_error, run.usage)
-    log.debug("最终输出全文：\n%s", run.text)
     return run

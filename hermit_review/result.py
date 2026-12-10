@@ -29,17 +29,45 @@ class Review:
     findings: list[Finding] = field(default_factory=list)
 
 
+_FENCED_JSON = re.compile(
+    r"^[ \t]*(?P<fence>\x60{3,})(?:json)?[ \t]*\r?\n(.*?)^[ \t]*(?P=fence)[ \t]*\r?$",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+)
+_JSON_START = re.compile(r'\{(?=\s*["}])')
+
+
 def _extract_json(text: str) -> dict:
-    cleaned = re.sub(r"```(?:json)?", "", text or "").strip()
+    cleaned = (text or "").strip()
     try:
         data = json.loads(cleaned)
     except json.JSONDecodeError:
-        start, end = cleaned.find("{"), cleaned.rfind("}")
-        if start == -1 or end <= start:
-            raise ValueError(f"评审结果里没有找到 JSON：{cleaned[:200]}")
-        data = json.loads(cleaned[start:end + 1])   # JSONDecodeError 本身就是 ValueError
+        fenced = list(_FENCED_JSON.finditer(cleaned))
+        if fenced:
+            candidates = []
+            for block in fenced:
+                try:
+                    candidate = json.loads(block[2])
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(candidate, dict) and "findings" in candidate:
+                    candidates.append(candidate)
+        else:
+            candidates = []
+            decode = json.JSONDecoder().raw_decode
+            start = 0
+            while match := _JSON_START.search(cleaned, start):
+                try:
+                    candidate, start = decode(cleaned, match.start())
+                except json.JSONDecodeError:
+                    start = match.end()
+                    continue
+                if "findings" in candidate:
+                    candidates.append(candidate)
+        if len(candidates) != 1:
+            raise ValueError("没有找到唯一的评审 JSON 对象") from None
+        data = candidates[0]
     if not isinstance(data, dict):
-        raise ValueError(f"评审结果不是 JSON 对象：{cleaned[:200]}")
+        raise ValueError("评审结果不是 JSON 对象")
     return data
 
 
@@ -54,6 +82,10 @@ def finalize_comment(body: str) -> str:
     return body
 
 
+def _optional_text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
 def parse_review(text: str) -> Review:
     data = _extract_json(text)
     findings = []
@@ -63,20 +95,20 @@ def parse_review(text: str) -> Review:
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("title"), str) or not item["title"].strip():
             continue
-        severity = str(item.get("severity", "low")).lower()
+        severity = _optional_text(item.get("severity")).lower()
         line = item.get("line")
         findings.append(Finding(
             severity=severity if severity in SEVERITY_ORDER else "low",
-            file=str(item.get("file", "")),
-            line=line if isinstance(line, int) else None,
-            title=str(item.get("title", "")).strip(),
-            detail=str(item.get("detail", "")).strip(),
-            suggestion=str(item.get("suggestion", "")).strip(),
+            file=_optional_text(item.get("file")),
+            line=line if type(line) is int and line > 0 else None,
+            title=item["title"].strip(),
+            detail=_optional_text(item.get("detail")),
+            suggestion=_optional_text(item.get("suggestion")),
         ))
     if items and not findings:
         raise ValueError("没有有效的问题条目")
     findings.sort(key=lambda f: SEVERITY_ORDER[f.severity])
-    return Review(summary=str(data.get("summary", "")).strip(), findings=findings)
+    return Review(summary=_optional_text(data.get("summary")), findings=findings)
 
 
 def render_markdown(review: Review, head_sha: str | None = None, *, partial: bool = False) -> str:
@@ -90,9 +122,10 @@ def render_markdown(review: Review, head_sha: str | None = None, *, partial: boo
         lines.append("在已评审的改动中没有发现需要处理的问题。" if partial else "没有发现需要处理的问题。")
         return finalize_comment("\n".join(lines) + "\n")
     for i, f in enumerate(review.findings, 1):
-        where = sanitize(f"{f.file}:{f.line}" if f.line else f.file).replace("`", "'")
+        where = sanitize(f"{f.file}:{f.line}" if f.file and f.line else f.file).replace("`", "'")
         lines.append(f"### {i}. [{SEVERITY_LABEL[f.severity]}] {sanitize(f.title)}")
-        lines.append(f"位置：`{where}`")
+        if where:
+            lines.append(f"位置：`{where}`")
         if f.detail:
             lines += ["", sanitize(f.detail)]
         if f.suggestion:

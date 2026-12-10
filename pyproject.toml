@@ -4,7 +4,7 @@ version = "0.0.1"
 description = "Let a coding agent review pull requests with read-only access to the whole repository."
 license = {text = "MIT"}
 requires-python = ">=3.10"
-dependencies = ["codebuddy-agent-sdk"]
+dependencies = ["codebuddy-agent-sdk>=0.3.310"]
 
 [build-system]
 requires = ["setuptools>=61"]
