@@ -30,8 +30,9 @@ READ_ONLY_TOOLS = ["Read", "Grep", "Glob"]
 DENIED_TOOLS = ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit",
                 "WebFetch", "WebSearch", "Task", "Agent"]
 PATH_KEYS = ("file_path", "path", "notebook_path")
-# 带 ReviewSession 时：补丁和问题清单走自定义工具，自带工具只留 Read（限行数）和 Grep。
-SESSION_BUILTIN_TOOLS = ["Read", "Grep"]
+# 带 ReviewSession 时：问题清单走自定义工具，自带工具留 Read（限行数）、Grep、Glob。
+# Glob 不能去掉：模型习惯性会调，有的 CLI 版本遇到工具集里没有的工具会直接中止整次执行。
+SESSION_BUILTIN_TOOLS = ["Read", "Grep", "Glob"]
 SESSION_READ_LIMIT = 200
 TRACE_RESULT_PREVIEW = 300  # 存在诊断步骤中，不写入日志
 # 软上限用完后再留几轮给模型写结论；CLI 的 max_turns 是硬上限，超了整次评审作废。
