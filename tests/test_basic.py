@@ -712,6 +712,12 @@ class ReviewSessionTest(unittest.TestCase):
                 args = {"file_path": "a.txt"} if given is None else {"file_path": "a.txt", "limit": given}
                 decision = asyncio.run(guard("Read", args, None))
                 self.assertEqual(decision.updated_input["limit"], expected)
+            # 第一轮里 None 和 5000 都落在 (a.txt, 1, 200)，已读 2 次；第 3 次被拒
+            denied = asyncio.run(guard("Read", {"file_path": "a.txt", "limit": 900}, None))
+            self.assertEqual(type(denied).__name__, "PermissionResultDeny")
+            self.assertIn("offset", denied.message)
+            moved = asyncio.run(guard("Read", {"file_path": "a.txt", "offset": 201}, None))
+            self.assertEqual(type(moved).__name__, "PermissionResultAllow")
             decision = asyncio.run(guard(TOOL_PREFIX + "record_finding", {"file": "../x"}, None))
             self.assertEqual(decision.updated_input, {"file": "../x"})
             self.assertEqual(type(asyncio.run(guard("Glob", {"pattern": "*"}, None))).__name__, "PermissionResultDeny")

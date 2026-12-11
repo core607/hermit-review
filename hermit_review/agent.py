@@ -33,7 +33,9 @@ PATH_KEYS = ("file_path", "path", "notebook_path")
 # 带 ReviewSession 时：问题清单走自定义工具，自带工具留 Read（限行数）、Grep、Glob。
 # Glob 不能去掉：模型习惯性会调，有的 CLI 版本遇到工具集里没有的工具会直接中止整次执行。
 SESSION_BUILTIN_TOOLS = ["Read", "Grep", "Glob"]
-SESSION_READ_LIMIT = 200
+SESSION_READ_LIMIT = 500
+# 同一段内容（同文件、同 offset、同 limit）最多读这么多次，再读就拒绝并提示换个做法，防止原地打转。
+REPEAT_READ_LIMIT = 2
 TRACE_RESULT_PREVIEW = 300  # 存在诊断步骤中，不写入日志
 # 软上限用完后再留几轮给模型写结论；CLI 的 max_turns 是硬上限，超了整次评审作废。
 GRACE_TURNS = 3
@@ -101,6 +103,7 @@ def make_path_guard(root: Path, on_deny: DenyCallback | None = None, *,
     """allowed：允许的工具名，默认只读三件套。read_limit：Read 单次最多读的行数，不带或超出就压到这个值。"""
     root = root.resolve()
     allowed = frozenset(READ_ONLY_TOOLS) if allowed is None else allowed
+    reads: dict[tuple[str, int, int], int] = {}
 
     async def deny(tool_name: str, tool_input: dict, reason: str):
         if on_deny:
@@ -137,6 +140,17 @@ def make_path_guard(root: Path, on_deny: DenyCallback | None = None, *,
             except (TypeError, ValueError):
                 limit = read_limit
             updated["limit"] = max(1, min(limit, read_limit))
+            try:
+                offset = int(tool_input.get("offset") or 1)
+            except (TypeError, ValueError):
+                offset = 1
+            key = (updated["file_path"], offset, updated["limit"])
+            reads[key] = reads.get(key, 0) + 1
+            if reads[key] > REPEAT_READ_LIMIT:
+                return await deny(tool_name, tool_input,
+                                  f"这一段（offset={offset}，limit={updated['limit']}）已经读过 {reads[key] - 1} 次，"
+                                  "内容不会变。要看后面的内容请增大 offset；这个文件看完了就把发现的问题用 "
+                                  "record_finding 记下，然后去看下一个文件。")
         return PermissionResultAllow(updated_input=updated)
 
     return guard
