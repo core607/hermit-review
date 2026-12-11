@@ -88,10 +88,7 @@ def _optional_text(value: object) -> str:
 
 
 def parse_review(text: str) -> Review:
-    return _review_from_data(_extract_json(text))
-
-
-def _review_from_data(data: dict) -> Review:
+    data = _extract_json(text)
     findings = []
     items = data.get("findings")
     if not isinstance(items, list):
