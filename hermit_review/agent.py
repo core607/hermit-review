@@ -223,19 +223,26 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
              options.model or "(默认)", workdir, max_turns, timeout, len(prompt))
     last_text = ""
     finished = False
+    # CLI 可能把一次回复拆成多条 AssistantMessage（文字、每个工具调用各一条），
+    # 所以按"收到工具结果之后的第一条回复"计轮，而不是按消息条数。
+    new_turn = True
 
     async def consume():
-        nonlocal last_text, turn, finished
+        nonlocal last_text, turn, finished, new_turn
         async with _review_messages(prompt, options) as messages:
             async for message in messages:
                 if isinstance(message, AssistantMessage):
-                    turn += 1
+                    if new_turn:
+                        turn += 1
+                        new_turn = False
                     texts = []
                     for block in message.content:
                         if isinstance(block, ThinkingBlock) and block.thinking.strip():
+                            log.debug("[第%d步] 思考：%s", turn, _short(block.thinking, 2000))
                             await record("thinking", text=block.thinking)
                         elif isinstance(block, TextBlock) and block.text.strip():
                             texts.append(block.text)
+                            log.debug("[第%d步] 模型：%s", turn, _short(block.text, 2000))
                             await record("text", text=block.text)
                         elif isinstance(block, ToolUseBlock):
                             tool_names[block.id] = block.name
@@ -253,9 +260,12 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                 elif isinstance(message, UserMessage) and isinstance(message.content, list):
                     for block in message.content:
                         if isinstance(block, ToolResultBlock):
+                            new_turn = True
                             name = tool_names.get(block.tool_use_id, "?")
                             body = _result_text(block.content)
                             lines = body.count("\n") + 1 if body else 0
+                            log.debug("[第%d步] %s 返回 %d 行 %d 字%s", turn, name, lines, len(body),
+                                      "（出错）" if block.is_error else "")
                             await record("tool_result", id=block.tool_use_id, tool=name,
                                          is_error=bool(block.is_error), chars=len(body), lines=lines,
                                          preview=_short(body, TRACE_RESULT_PREVIEW))
