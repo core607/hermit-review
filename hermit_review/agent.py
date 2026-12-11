@@ -37,8 +37,10 @@ SESSION_READ_LIMIT = 500
 # 同一段内容（同文件、同 offset、同 limit）最多读这么多次，再读就拒绝并提示换个做法，防止原地打转。
 REPEAT_READ_LIMIT = 2
 TRACE_RESULT_PREVIEW = 300  # 存在诊断步骤中，不写入日志
-# 软上限用完后再留几轮给模型写结论；CLI 的 max_turns 是硬上限，超了整次评审作废。
+# 软上限用完后再留几轮给模型收尾，还不结束就由我们主动断开（已记录的问题照样保留）。
+# CLI 自己的 max_turns 计数方式和我们不同（数得更快），只设成远大于此的兜底，不靠它停。
 GRACE_TURNS = 3
+CLI_TURNS_FACTOR = 4
 FINAL_NOTICE = ("工具轮数已用完，工具已停用。不要再调用任何工具，下一次回复直接按要求输出最终 JSON："
                 "只根据已经读到的内容下结论，没能确认的问题标为 unverified。")
 SESSION_FINAL_NOTICE = ("工具轮数已用完，读取类工具已停用。还没记录的问题现在立刻用 record_finding 记下"
@@ -264,7 +266,7 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
         permission_mode="default",
         can_use_tool=budgeted,
         hooks={"PreToolUse": [HookMatcher(hooks=[cast(Any, pre_tool_use)])]},
-        max_turns=max_turns + GRACE_TURNS,
+        max_turns=(max_turns + GRACE_TURNS) * CLI_TURNS_FACTOR,
         agents=None,
         persist_session=False,
         setting_sources=[],
@@ -292,6 +294,11 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                     if new_turn:
                         turn += 1
                         new_turn = False
+                        if turn > max_turns + GRACE_TURNS:
+                            log.warning("超过 %d 轮仍未收尾，主动结束", max_turns + GRACE_TURNS)
+                            await record("error", error="turn_limit")
+                            run.is_error = True
+                            break
                     texts = []
                     for block in message.content:
                         if isinstance(block, ThinkingBlock) and block.thinking.strip():
@@ -323,6 +330,9 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                             lines = body.count("\n") + 1 if body else 0
                             log.debug("[第%d步] %s 返回 %d 行 %d 字%s", turn, name, lines, len(body),
                                       "（出错）" if block.is_error else "")
+                            if name in LEDGER_TOOLS:  # 记账结果很短又关键，直接打全文
+                                log.info("[第%d步] %s 返回%s：%s", turn, name.removeprefix(TOOL_PREFIX),
+                                         "（出错）" if block.is_error else "", _short(body, 600))
                             await record("tool_result", id=block.tool_use_id, tool=name,
                                          is_error=bool(block.is_error), chars=len(body), lines=lines,
                                          preview=_short(body, TRACE_RESULT_PREVIEW))

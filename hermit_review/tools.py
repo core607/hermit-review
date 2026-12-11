@@ -10,10 +10,14 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 SERVER_NAME = "hermit"
 TOOL_PREFIX = f"mcp__{SERVER_NAME}__"
@@ -167,6 +171,21 @@ class ReviewSession:
 
     # ---------- 注册给 CLI ----------
 
+    @staticmethod
+    def _unwrap(args: Any, field: str) -> dict[str, Any]:
+        """不同 CLI 版本传参的包法可能不同：外面多包一层，或者整个参数是 JSON 字符串。"""
+        for _ in range(3):
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    return {}
+            elif isinstance(args, dict) and field not in args and len(args) == 1:
+                args = next(iter(args.values()))
+            else:
+                break
+        return args if isinstance(args, dict) else {}
+
     def mcp_server(self):
         from codebuddy_agent_sdk import CallToolResult, create_sdk_mcp_server, tool
 
@@ -190,7 +209,8 @@ class ReviewSession:
                   "suggestion": {"type": "string", "description": "建议怎么改"},
               }, "required": ["severity", "file", "title", "detail"]})
         async def record_finding(args: dict[str, Any]) -> CallToolResult:
-            return reply(self.record(args))
+            log.debug("record_finding 收到参数：%s", json.dumps(args, ensure_ascii=False, default=str)[:500])
+            return reply(self.record(self._unwrap(args, "severity")))
 
         @tool("retract_finding",
               "撤回清单里的一条。只有读到了能证明它不成立的新证据时才能撤回，并写明证据；只是不确定的话不要撤回。",
@@ -199,6 +219,7 @@ class ReviewSession:
                   "evidence": {"type": "string", "description": "证明它不成立的证据：哪个文件哪几行、为什么"},
               }, "required": ["id", "evidence"]})
         async def retract_finding(args: dict[str, Any]) -> CallToolResult:
-            return reply(self.retract(args))
+            log.debug("retract_finding 收到参数：%s", json.dumps(args, ensure_ascii=False, default=str)[:500])
+            return reply(self.retract(self._unwrap(args, "id")))
 
         return create_sdk_mcp_server(SERVER_NAME, tools=[record_finding, retract_finding])

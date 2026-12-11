@@ -88,7 +88,8 @@ async def review_pull_request(pr: PullRequest, *, git_username: str | None = Non
         findings.sort(key=lambda f: SEVERITY_ORDER[f.severity])
         retracted = [e for e in session.entries if e.retracted_reason is not None]
         if run.is_error and not findings:
-            log.warning("评审未完成：模型没有正常结束，也没有记录任何问题")
+            log.warning("评审未完成：模型没有正常结束，清单里没有有效问题（共记录 %d 条，撤回 %d 条）",
+                        len(session.entries), len(retracted))
             review, markdown = None, "AI 评审未完成，无法给出结论。请重试。"
         else:
             summary = final.summary
