@@ -22,7 +22,7 @@ from codebuddy_agent_sdk import (
 )
 from codebuddy_agent_sdk.transport import SubprocessTransport
 
-from .tools import LEDGER_TOOLS, TOOL_PREFIX, ReviewSession
+from .tools import FILES_DIR, LEDGER_TOOLS, TOOL_PREFIX, ReviewSession
 
 log = logging.getLogger(__name__)
 
@@ -214,11 +214,26 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
         guard = make_path_guard(workdir, on_deny, allowed=frozenset(builtin) | names,
                                 read_limit=SESSION_READ_LIMIT)
 
+    patch_turn: dict[str, Any] = {"turn": None, "path": None}
+
     async def budgeted(tool_name, tool_input, options):
         if turn >= max_turns and tool_name not in LEDGER_TOOLS:
             log.info("[第%d步] 轮数用完，拒绝 %s，要求出结论", turn, tool_name)
             await record("denied", tool=tool_name, input=tool_input, reason="budget")
             return PermissionResultDeny(message=notice)
+        if session is not None and tool_name == "Read":
+            # 补丁一轮只读一个文件：一口气全读进来，就又回到了"一次塞满、看了也记不住"。
+            path = str(tool_input.get("file_path") or "").replace("\\", "/")
+            if f"{FILES_DIR}/diff/" in path:
+                name = path.rsplit("/", 1)[-1]
+                if patch_turn["turn"] == turn and patch_turn["path"] != name:
+                    reason = (f"补丁要一个文件一个文件地看：这一轮已经在读 {patch_turn['path']}。先把它分析完"
+                              "（写几句分析，有问题用 record_finding 记下），下一轮再读下一个补丁。"
+                              "仓库里的其他文件可以并行读。")
+                    log.info("[第%d步] 拒绝同一轮读第二个补丁 %s", turn, name)
+                    await record("denied", tool=tool_name, input=tool_input, reason="one_patch_per_turn")
+                    return PermissionResultDeny(message=reason)
+                patch_turn.update(turn=turn, path=name)
         return await guard(tool_name, tool_input, options)
 
     async def pre_tool_use(hook_input, _tool_use_id, _context):
