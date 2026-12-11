@@ -455,6 +455,17 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(authenticated["GIT_CONFIG_VALUE_0"], "false")
         self.assertFalse(any("Authorization" in value for value in _git_env("").values()))
 
+    def test_http_token_requires_explicit_http_origin(self):
+        from hermit_review.workspace import _authorized_origin
+
+        self.assertEqual(_authorized_origin("http://10.0.0.1/group/repo.git", "https:http", "t",
+                                            "http://10.0.0.1"), "http://10.0.0.1")
+        for repo_url, trusted in (("https://10.0.0.1/repo", "http://10.0.0.1"),
+                                  ("http://10.0.0.1/repo", "http://10.0.0.2"),
+                                  ("http://10.0.0.1/repo", "http://10.0.0.1/group")):
+            with self.subTest(repo_url=repo_url, trusted=trusted), self.assertRaises(GitError):
+                _authorized_origin(repo_url, "https:http", "t", trusted)
+
     def test_large_diff_is_explicitly_partial(self):
         from hermit_review.workspace import _read_pipe
 

@@ -194,9 +194,13 @@ def _authorized_origin(url: str, protocols: str, token: str | None, trusted: str
     scheme, origin = _validate_url(url, protocols)
     if not token or scheme == "file":
         return None
-    if scheme != "https" or not trusted:
-        raise GitError("使用 Git 令牌必须提供受信 HTTPS origin")
-    _, trusted_origin = _validate_url(trusted.rstrip("/") + "/", "https")
+    # 令牌默认只发往 HTTPS。内网平台只有 HTTP 时，须把受信 origin 显式写成 http://，
+    # 视为调用方接受令牌明文传输；https 的仓库地址不会因此降级。
+    if scheme not in ("https", "http") or not trusted:
+        raise GitError("使用 Git 令牌必须提供受信 origin")
+    trusted_scheme, trusted_origin = _validate_url(trusted.rstrip("/") + "/", "https:http")
+    if scheme != trusted_scheme:
+        raise GitError("仓库地址与受信 origin 的协议不一致")
     if origin != trusted_origin or urlsplit(trusted).path not in {"", "/"}:
         raise GitError("仓库不在 Git 令牌授权的 origin")
     return origin

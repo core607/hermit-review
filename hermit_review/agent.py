@@ -29,6 +29,10 @@ DENIED_TOOLS = ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit",
                 "WebFetch", "WebSearch", "Task", "Agent"]
 PATH_KEYS = ("file_path", "path", "notebook_path")
 TRACE_RESULT_PREVIEW = 300  # 存在诊断步骤中，不写入日志
+# 软上限用完后再留几轮给模型写结论；CLI 的 max_turns 是硬上限，超了整次评审作废。
+GRACE_TURNS = 3
+FINAL_NOTICE = ("工具轮数已用完，工具已停用。不要再调用任何工具，下一次回复直接按要求输出最终 JSON："
+                "只根据已经读到的内容下结论，没能确认的问题标为 unverified。")
 
 
 @dataclass
@@ -72,6 +76,9 @@ def _result_text(content: Any) -> str:
 def _validated_path(root: Path, value: object) -> Path:
     if not isinstance(value, str) or not value or value.casefold().startswith(("~", "@", "file:")):
         raise ValueError("不支持的路径格式")
+    if os.name == "nt":
+        # Windows 上 CLI 传来的绝对路径用反斜杠；统一成正斜杠后照常做仓库内校验。
+        value = value.replace("\\", "/")
     if "\\" in value or any(ord(char) < 32 for char in value):
         raise ValueError("不支持的路径格式")
     if PureWindowsPath(value).drive and not Path(value).is_absolute():
@@ -165,9 +172,16 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
 
     guard = make_path_guard(workdir, on_deny)
 
+    async def budgeted(tool_name, tool_input, options):
+        if turn >= max_turns:
+            log.info("[第%d步] 轮数用完，拒绝 %s，要求出结论", turn, tool_name)
+            await record("denied", tool=tool_name, input=tool_input, reason="budget")
+            return PermissionResultDeny(message=FINAL_NOTICE)
+        return await guard(tool_name, tool_input, options)
+
     async def pre_tool_use(hook_input, _tool_use_id, _context):
         # In-workdir calls need no approval in CodeBuddy; validate those too.
-        decision = await guard(hook_input.get("tool_name"), hook_input.get("tool_input") or {}, None)
+        decision = await budgeted(hook_input.get("tool_name"), hook_input.get("tool_input") or {}, None)
         if isinstance(decision, PermissionResultDeny):
             return {"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -191,9 +205,9 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
         allowed_tools=[],
         disallowed_tools=list(DENIED_TOOLS),
         permission_mode="default",
-        can_use_tool=guard,
+        can_use_tool=budgeted,
         hooks={"PreToolUse": [HookMatcher(hooks=[pre_tool_use])]},
-        max_turns=max_turns,
+        max_turns=max_turns + GRACE_TURNS,
         agents=None,
         persist_session=False,
         setting_sources=[],
@@ -246,7 +260,8 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                                          is_error=bool(block.is_error), chars=len(body), lines=lines,
                                          preview=_short(body, TRACE_RESULT_PREVIEW))
                 elif isinstance(message, SystemMessage):
-                    log.debug("系统消息 %s", message.subtype)
+                    log.debug("系统消息 %s %s", message.subtype,
+                              json.dumps(message.data, ensure_ascii=False, default=str)[:300])
                 elif isinstance(message, ErrorMessage):
                     run.is_error = True
                     await record("error", error="stream_error")
@@ -266,7 +281,8 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
         await asyncio.wait_for(consume(), timeout)
     except CodeBuddySDKError as exc:
         run.is_error = True
-        log.warning("SDK 评审失败：%s", type(exc).__name__)
+        log.warning("SDK 评审失败：%s subtype=%s errors=%s", type(exc).__name__,
+                    getattr(exc, "subtype", None), getattr(exc, "errors", None))
         await record("error", error=type(exc).__name__)
     except asyncio.TimeoutError:
         log.error("agent 超时（%ss），已进行 %d 步、调用工具 %d 次",

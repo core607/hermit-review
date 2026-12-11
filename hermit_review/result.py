@@ -6,8 +6,8 @@ import json
 import re
 from dataclasses import dataclass, field
 
-SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
-SEVERITY_LABEL = {"high": "严重", "medium": "一般", "low": "轻微"}
+SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "unverified": 3}
+SEVERITY_LABEL = {"high": "严重", "medium": "一般", "low": "轻微", "unverified": "待核实"}
 # 评论长度上限（GitHub 是 65536 字符，其他平台更小也有可能），超出截断
 MAX_COMMENT_CHARS = 30_000
 _ZWSP = "\u200b"
