@@ -103,7 +103,7 @@ class ReviewQueue:
         if job.review_id in self._active_status:
             raise ValueError("review_id 仍在使用")
         if job.sequence is not None:
-            self._active_sequences[pr] = sequence
+            self._active_sequences[pr] = (job.sequence, job.head_sha, False)
         self._remember(self._seen, key, None)
         if pending:
             self._finish(pending, "superseded")

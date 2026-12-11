@@ -254,6 +254,7 @@ async def _git_output(*args: str, cwd: Path | None = None, env: dict[str, str],
         raise
 
     async def collect():
+        assert proc.stdout is not None and proc.stderr is not None  # 上面都设成了 PIPE
         out, err, _ = await asyncio.gather(
             _read_pipe(proc.stdout, limit), _read_pipe(proc.stderr, 4000), proc.wait()
         )

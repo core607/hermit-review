@@ -94,7 +94,7 @@ async def review_pull_request(pr: PullRequest, *, git_username: str | None = Non
             log.info("评审完成：%d 个问题（%s），撤回 %d 条", len(findings),
                      ", ".join(f"{f.severity}:{f.file}" for f in findings) or "无", len(retracted))
             for entry in retracted:
-                log.info("已撤回 %s %s：%s", entry.id, entry.title, entry.retracted_reason[:300])
+                log.info("已撤回 %s %s：%s", entry.id, entry.title, (entry.retracted_reason or "")[:300])
         duration = round(time.monotonic() - started, 2)
         log.info("评审结束，总用时 %.1fs", duration)
         return ReviewOutcome(head_sha=ws.head_sha, review=review, markdown=markdown,

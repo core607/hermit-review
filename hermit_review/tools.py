@@ -168,11 +168,12 @@ class ReviewSession:
     # ---------- 注册给 CLI ----------
 
     def mcp_server(self):
-        from codebuddy_agent_sdk import create_sdk_mcp_server, tool
+        from codebuddy_agent_sdk import CallToolResult, create_sdk_mcp_server, tool
 
-        def reply(result: tuple[str, bool]) -> dict[str, Any]:
+        # 返回值标成 CallToolResult：@tool 的类型签名要求这个，写 dict 的话 IDE 会报类型错误（运行不受影响）。
+        def reply(result: tuple[str, bool]) -> CallToolResult:
             text, is_error = result
-            out: dict[str, Any] = {"content": [{"type": "text", "text": text}]}
+            out: CallToolResult = {"content": [{"type": "text", "text": text}]}
             if is_error:
                 out["isError"] = True
             return out
@@ -188,7 +189,7 @@ class ReviewSession:
                   "detail": {"type": "string", "description": "触发条件、后果，以及怎么核实的；unverified 写明还缺什么证据"},
                   "suggestion": {"type": "string", "description": "建议怎么改"},
               }, "required": ["severity", "file", "title", "detail"]})
-        async def record_finding(args: dict[str, Any]) -> dict[str, Any]:
+        async def record_finding(args: dict[str, Any]) -> CallToolResult:
             return reply(self.record(args))
 
         @tool("retract_finding",
@@ -197,7 +198,7 @@ class ReviewSession:
                   "id": {"type": "string", "description": "要撤回的编号，例如 F2"},
                   "evidence": {"type": "string", "description": "证明它不成立的证据：哪个文件哪几行、为什么"},
               }, "required": ["id", "evidence"]})
-        async def retract_finding(args: dict[str, Any]) -> dict[str, Any]:
+        async def retract_finding(args: dict[str, Any]) -> CallToolResult:
             return reply(self.retract(args))
 
         return create_sdk_mcp_server(SERVER_NAME, tools=[record_finding, retract_finding])

@@ -13,7 +13,7 @@ from collections.abc import Awaitable
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 from codebuddy_agent_sdk import (
     AssistantMessage, CodeBuddyAgentOptions, CodeBuddySDKClient, CodeBuddySDKError,
@@ -149,7 +149,7 @@ async def _review_messages(prompt: str, options: CodeBuddyAgentOptions):
     client = CodeBuddySDKClient(options=options, transport=transport)
     try:
         await client.connect(prompt)
-        async with aclosing(client.receive_response()) as messages:
+        async with aclosing(cast(Any, client.receive_response())) as messages:  # SDK 的类型标注没写 aclose
             yield messages
     finally:
         try:
@@ -233,7 +233,7 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
         disallowed_tools=list(DENIED_TOOLS),
         permission_mode="default",
         can_use_tool=budgeted,
-        hooks={"PreToolUse": [HookMatcher(hooks=[pre_tool_use])]},
+        hooks={"PreToolUse": [HookMatcher(hooks=[cast(Any, pre_tool_use)])]},
         max_turns=max_turns + GRACE_TURNS,
         agents=None,
         persist_session=False,
