@@ -89,7 +89,7 @@ class ResultTest(unittest.TestCase):
     def test_prompt_keeps_braces(self):
         prompt = build_prompt("+ x = {1: 2}")
         self.assertIn("+ x = {1: 2}", prompt)
-        self.assertIn('"findings"', prompt)
+        self.assertIn('{"summary": ', prompt)
 
 
 class QueueTest(unittest.TestCase):
@@ -607,13 +607,13 @@ class AgentTest(unittest.TestCase):
 
         async def scenario(workdir):
             config = CodeBuddyAgentOptions(thinking={"type": "disabled"})
-            async def review(path, prompt, *, base_options, **_):
+            async def review(path, prompt, *, base_options, session, **_):
                 self.assertIs(base_options, config)
                 self.assertNotIn("PATCH_PAYLOAD", prompt)
-                self.assertEqual(next(path.glob("hermit-diff-*.patch")).read_text(), "PATCH_PAYLOAD")
+                self.assertIn("PATCH_PAYLOAD", (path / ".git/hermit-review/diff/001.patch").read_text())
                 return AgentRun(text='{"summary": "PRIVATE_RAW", "findings": []}', is_error=True)
 
-            ws = Workspace(workdir, "abc", "def", "PATCH_PAYLOAD", False)
+            ws = Workspace(workdir, "abc", "def", "diff --git a/x.py b/x.py\n+++ b/x.py\n+PATCH_PAYLOAD", False)
             pr = PullRequest("test#1", "1", "https://example.invalid/test", "head", "base")
             with patch("hermit_review.pipeline.checkout", AsyncMock(return_value=ws)), \
                     patch("hermit_review.agent.run_review", review):
@@ -634,8 +634,8 @@ class AgentTest(unittest.TestCase):
             async def review(path, prompt, **_):
                 self.assertNotIn("TITLE_PAYLOAD", prompt)
                 self.assertNotIn("BODY_PAYLOAD", prompt)
-                info = next(path.glob("hermit-pr-*.md"))
-                self.assertIn(info.name, prompt)
+                info = path / ".git/hermit-review/pr.md"
+                self.assertIn(".git/hermit-review/pr.md", prompt)
                 self.assertIn("TITLE_PAYLOAD", info.read_text())
                 self.assertIn("BODY_PAYLOAD", info.read_text())
                 return AgentRun(text='{"summary": "ok", "findings": []}')
@@ -652,6 +652,69 @@ class AgentTest(unittest.TestCase):
             workdir = Path(tmp, "workspace")
             workdir.mkdir()
             asyncio.run(scenario(workdir))
+
+
+class ReviewSessionTest(unittest.TestCase):
+    PATCH = ("diff --git a/src/a.py b/src/a.py\nindex 1..2 100644\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-x\n+y\n"
+             "diff --git a/old.txt b/new.txt\nsimilarity index 90%\nrename from old.txt\nrename to new.txt\n"
+             "--- a/old.txt\n+++ b/new.txt\n@@ -1 +1 @@\n-a\n+b\n"
+             "diff --git a/gone.py b/gone.py\ndeleted file mode 100644\n--- a/gone.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-z\n"
+             "diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n")
+
+    def test_split_patch_keys_by_new_path(self):
+        from hermit_review.tools import split_patch
+        files = split_patch(self.PATCH)
+        self.assertEqual(list(files), ["src/a.py", "new.txt", "gone.py", "img.png"])
+        self.assertTrue(files["src/a.py"].startswith("diff --git a/src/a.py"))
+        self.assertIn("+b", files["new.txt"])
+        self.assertNotIn("diff --git a/gone.py", files["new.txt"])
+
+    def test_write_files_lists_each_patch(self):
+        from hermit_review.tools import ReviewSession
+        manifest = "M\tsrc/a.py\nR090\told.txt\tnew.txt\nD\tgone.py\nA\tmissing.py\n"
+        session = ReviewSession(self.PATCH, manifest, patch_truncated=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            listing = (root / session.write_files(root)).read_text()
+            self.assertIn("src/a.py\t（diff 7 行）\t补丁：.git/hermit-review/diff/001.patch", listing)
+            self.assertIn("new.txt", listing)
+            self.assertIn("missing.py\t（补丁中没有", listing)
+            self.assertIn("被截断", listing)
+            self.assertIn("+y", (root / ".git/hermit-review/diff/001.patch").read_text())
+
+    def test_ledger_requires_evidence_to_retract(self):
+        from hermit_review.tools import ReviewSession
+        session = ReviewSession("")
+        self.assertTrue(session.record({"severity": "bogus", "title": "t"})[1])
+        text, error = session.record({"severity": "HIGH", "file": "b/x.py", "line": "12", "title": "坏了",
+                                      "detail": "d"})
+        self.assertFalse(error)
+        self.assertIn("F1 [high] x.py:12 坏了", text)
+        session.record({"severity": "unverified", "file": "y.py", "title": "可能坏了", "detail": "d"})
+        self.assertTrue(session.retract({"id": "F2", "evidence": "不确定"})[1])
+        self.assertEqual(len(session.active()), 2)
+        text, error = session.retract({"id": "f2", "evidence": "读了 y.py 第 3-9 行，调用前已校验"})
+        self.assertFalse(error)
+        self.assertEqual([e.id for e in session.active()], ["F1"])
+        self.assertTrue(session.retract({"id": "F2", "evidence": "再撤回一次也不行的证据"})[1])
+
+    def test_guard_clamps_read_and_allows_ledger_after_budget(self):
+        try:
+            from hermit_review.agent import make_path_guard
+        except ImportError:
+            self.skipTest("没装 codebuddy-agent-sdk")
+        from hermit_review.tools import TOOL_PREFIX
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guard = make_path_guard(root, allowed=frozenset({"Read", "Grep", TOOL_PREFIX + "record_finding"}),
+                                    read_limit=200)
+            for given, expected in ((None, 200), (50, 50), (5000, 200)):
+                args = {"file_path": "a.txt"} if given is None else {"file_path": "a.txt", "limit": given}
+                decision = asyncio.run(guard("Read", args, None))
+                self.assertEqual(decision.updated_input["limit"], expected)
+            decision = asyncio.run(guard(TOOL_PREFIX + "record_finding", {"file": "../x"}, None))
+            self.assertEqual(decision.updated_input, {"file": "../x"})
+            self.assertEqual(type(asyncio.run(guard("Glob", {"pattern": "*"}, None))).__name__, "PermissionResultDeny")
 
 
 if __name__ == "__main__":

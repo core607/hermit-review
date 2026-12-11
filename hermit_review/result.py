@@ -88,7 +88,25 @@ def _optional_text(value: object) -> str:
 
 
 def parse_review(text: str) -> Review:
-    data = _extract_json(text)
+    return _review_from_data(_extract_json(text))
+
+
+def parse_final(text: str) -> Review:
+    """带问题清单评审时的最终回复：问题已经通过工具记录，这里只要 summary；findings 可省略。
+    回复不是 JSON 时，把原文当总结（截断），不让一句格式错误毁掉整份清单。"""
+    try:
+        data = _extract_json(text)
+    except ValueError:
+        return Review(summary=_optional_text(text)[:1000])
+    if not isinstance(data.get("findings"), list):
+        data = {**data, "findings": []}
+    try:
+        return _review_from_data(data)
+    except ValueError:
+        return Review(summary=_optional_text(data.get("summary")))
+
+
+def _review_from_data(data: dict) -> Review:
     findings = []
     items = data.get("findings")
     if not isinstance(items, list):

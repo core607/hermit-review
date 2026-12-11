@@ -22,17 +22,24 @@ from codebuddy_agent_sdk import (
 )
 from codebuddy_agent_sdk.transport import SubprocessTransport
 
+from .tools import LEDGER_TOOLS, TOOL_PREFIX, ReviewSession
+
 log = logging.getLogger(__name__)
 
 READ_ONLY_TOOLS = ["Read", "Grep", "Glob"]
 DENIED_TOOLS = ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit",
                 "WebFetch", "WebSearch", "Task", "Agent"]
 PATH_KEYS = ("file_path", "path", "notebook_path")
+# 带 ReviewSession 时：补丁和问题清单走自定义工具，自带工具只留 Read（限行数）和 Grep。
+SESSION_BUILTIN_TOOLS = ["Read", "Grep"]
+SESSION_READ_LIMIT = 200
 TRACE_RESULT_PREVIEW = 300  # 存在诊断步骤中，不写入日志
 # 软上限用完后再留几轮给模型写结论；CLI 的 max_turns 是硬上限，超了整次评审作废。
 GRACE_TURNS = 3
 FINAL_NOTICE = ("工具轮数已用完，工具已停用。不要再调用任何工具，下一次回复直接按要求输出最终 JSON："
                 "只根据已经读到的内容下结论，没能确认的问题标为 unverified。")
+SESSION_FINAL_NOTICE = ("工具轮数已用完，读取类工具已停用。还没记录的问题现在立刻用 record_finding 记下"
+                        "（没能确认的标 unverified），然后按要求输出最终 JSON 结束。")
 
 
 @dataclass
@@ -88,8 +95,11 @@ def _validated_path(root: Path, value: object) -> Path:
     return target
 
 
-def make_path_guard(root: Path, on_deny: DenyCallback | None = None):
+def make_path_guard(root: Path, on_deny: DenyCallback | None = None, *,
+                    allowed: frozenset[str] | None = None, read_limit: int | None = None):
+    """allowed：允许的工具名，默认只读三件套。read_limit：Read 单次最多读的行数，不带或超出就压到这个值。"""
     root = root.resolve()
+    allowed = frozenset(READ_ONLY_TOOLS) if allowed is None else allowed
 
     async def deny(tool_name: str, tool_input: dict, reason: str):
         if on_deny:
@@ -99,9 +109,11 @@ def make_path_guard(root: Path, on_deny: DenyCallback | None = None):
         return PermissionResultDeny(message=reason)
 
     async def guard(tool_name: str, tool_input: dict[str, Any], _options: Any):
-        if tool_name not in READ_ONLY_TOOLS:
+        if tool_name not in allowed:
             return await deny(tool_name, tool_input, f"评审时不允许使用 {tool_name}")
         updated = dict(tool_input)
+        if tool_name.startswith(TOOL_PREFIX):
+            return PermissionResultAllow(updated_input=updated)  # 自定义工具在自己的实现里校验参数
         for key in PATH_KEYS:
             value = tool_input.get(key)
             if value is None:
@@ -118,6 +130,12 @@ def make_path_guard(root: Path, on_deny: DenyCallback | None = None):
                     or any(char in pattern for char in "\\:{}")
                     or ".." in pattern.split("/")):
                 return await deny(tool_name, tool_input, "Glob 只接受仓库内的相对匹配模式")
+        if tool_name == "Read" and read_limit:
+            try:
+                limit = int(tool_input.get("limit") or read_limit)
+            except (TypeError, ValueError):
+                limit = read_limit
+            updated["limit"] = max(1, min(limit, read_limit))
         return PermissionResultAllow(updated_input=updated)
 
     return guard
@@ -143,7 +161,8 @@ async def _review_messages(prompt: str, options: CodeBuddyAgentOptions):
 async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                      max_turns: int = 30, timeout: float = 900,
                      base_options: CodeBuddyAgentOptions | None = None,
-                     on_step: StepCallback | None = None) -> AgentRun:
+                     on_step: StepCallback | None = None,
+                     session: ReviewSession | None = None) -> AgentRun:
     """跑完整个 agent 循环，返回最终答案。超时抛 asyncio.TimeoutError。
 
     base_options 会被复制一份再改，调用方传进来的对象不受影响，可以放心复用。
@@ -170,13 +189,21 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                     json.dumps(tool_input, ensure_ascii=False)[:300], reason)
         await record("denied", tool=tool_name, input=tool_input, reason=reason)
 
-    guard = make_path_guard(workdir, on_deny)
+    if session is None:
+        builtin, mcp_servers, notice = list(READ_ONLY_TOOLS), {}, FINAL_NOTICE
+        guard = make_path_guard(workdir, on_deny)
+    else:
+        server = session.mcp_server()
+        names = frozenset(TOOL_PREFIX + name for name in server["server"].tools)
+        builtin, mcp_servers, notice = list(SESSION_BUILTIN_TOOLS), {server["name"]: server}, SESSION_FINAL_NOTICE
+        guard = make_path_guard(workdir, on_deny, allowed=frozenset(builtin) | names,
+                                read_limit=SESSION_READ_LIMIT)
 
     async def budgeted(tool_name, tool_input, options):
-        if turn >= max_turns:
+        if turn >= max_turns and tool_name not in LEDGER_TOOLS:
             log.info("[第%d步] 轮数用完，拒绝 %s，要求出结论", turn, tool_name)
             await record("denied", tool=tool_name, input=tool_input, reason="budget")
-            return PermissionResultDeny(message=FINAL_NOTICE)
+            return PermissionResultDeny(message=notice)
         return await guard(tool_name, tool_input, options)
 
     async def pre_tool_use(hook_input, _tool_use_id, _context):
@@ -201,7 +228,7 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
     options = dataclasses.replace(
         base_options,
         cwd=str(workdir),
-        tools=list(READ_ONLY_TOOLS),
+        tools=builtin,
         allowed_tools=[],
         disallowed_tools=list(DENIED_TOOLS),
         permission_mode="default",
@@ -211,7 +238,7 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
         agents=None,
         persist_session=False,
         setting_sources=[],
-        mcp_servers={},
+        mcp_servers=mcp_servers,
         env=env,
         extra_args={**base_options.extra_args, "strict-mcp-config": None, "no-plugin-management": None},
         stderr=None,
