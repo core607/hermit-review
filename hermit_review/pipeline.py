@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import time
@@ -36,14 +37,14 @@ class ReviewOutcome:
 
 async def review_pull_request(pr: PullRequest, *, git_username: str | None = None,
                               git_token: str | None = None, model: str | None = None,
-                              prompt_template: str = DEFAULT_PROMPT, max_turns: int = 30,
+                              prompt_template: str = DEFAULT_PROMPT, max_turns: int = 40,
                               timeout: float = 900, work_dir: str | None = None,
                               git_timeout: float = 300,
                               allow_protocols: str = DEFAULT_PROTOCOLS, trusted_git_origin: str | None = None,
                               base_options: CodeBuddyAgentOptions | None = None,
                               on_step: StepCallback | None = None, review_id: str | None = None) -> ReviewOutcome:
     """review_id：日志里的评审 ID。在 ReviewQueue 里跑时已经带上了，不用传；单独调用时不传会自动生成。"""
-    from .agent import run_review  # 延迟导入：没装 SDK 时，其余模块照样能用、能测
+    from .agent import AgentRun, run_review  # 延迟导入：没装 SDK 时，其余模块照样能用、能测
 
     ctx = contextlib.nullcontext()
     if review_id or current_context() == "-":
@@ -69,9 +70,13 @@ async def review_pull_request(pr: PullRequest, *, git_username: str | None = Non
                     f"标题：{pr.title.strip()}\n\n描述：\n{pr.description.strip() or '（无）'}\n", encoding="utf-8")
                 entry = f"先用 Read 读 {info}（PR 标题和描述），再读 " + entry[len("请先用 Read 读 "):]
             prompt = build_prompt(entry, ws.diff_truncated or ws.manifest_truncated, prompt_template)
-            run = await run_review(ws.path, prompt, model=model, max_turns=max_turns,
-                                   timeout=timeout, base_options=base_options, on_step=on_step,
-                                   session=session)
+            try:
+                run = await run_review(ws.path, prompt, model=model, max_turns=max_turns,
+                                       timeout=timeout, base_options=base_options, on_step=on_step,
+                                       session=session)
+            except asyncio.TimeoutError:
+                # 超时也不丢清单：已经记下的问题照常出报告，标明没有正常结束。
+                run = AgentRun(text="", is_error=True)
         finally:
             ws.cleanup()
 

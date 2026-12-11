@@ -653,6 +653,28 @@ class AgentTest(unittest.TestCase):
             workdir.mkdir()
             asyncio.run(scenario(workdir))
 
+    def test_pipeline_keeps_ledger_when_agent_times_out(self):
+        from hermit_review import review_pull_request, PullRequest, Workspace
+
+        async def scenario(workdir):
+            async def review(path, prompt, *, session, **_):
+                session.record({"severity": "high", "file": "x.py", "line": 3, "title": "记下的问题", "detail": "d"})
+                raise asyncio.TimeoutError
+
+            ws = Workspace(workdir, "abc", "def", "diff --git a/x.py b/x.py\n+++ b/x.py\n+y", False)
+            pr = PullRequest("test#1", "1", "https://example.invalid/test", "head", "base")
+            with patch("hermit_review.pipeline.checkout", AsyncMock(return_value=ws)), \
+                    patch("hermit_review.agent.run_review", review):
+                outcome = await review_pull_request(pr)
+            self.assertIsNotNone(outcome.review)
+            self.assertIn("记下的问题", outcome.markdown)
+            self.assertIn("没有正常结束", outcome.markdown)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp, "workspace")
+            workdir.mkdir()
+            asyncio.run(scenario(workdir))
+
 
 class ReviewSessionTest(unittest.TestCase):
     PATCH = ("diff --git a/src/a.py b/src/a.py\nindex 1..2 100644\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-x\n+y\n"
