@@ -64,8 +64,15 @@ async def review_pull_request(pr: PullRequest, *, git_username: str | None = Non
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=ws.path,
                                              prefix="hermit-files-", suffix=".txt", delete=False) as manifest:
                 manifest.write(ws.changed_files)
+            entry = f"请用 Read 分段读取 {Path(patch.name).name}（补丁）和 {Path(manifest.name).name}（变更文件）"
+            if pr.title.strip() or pr.description.strip():
+                # 标题和描述是作者写的，同补丁一样只经工具结果交给模型。
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=ws.path,
+                                                 prefix="hermit-pr-", suffix=".md", delete=False) as info:
+                    info.write(f"标题：{pr.title.strip()}\n\n描述：\n{pr.description.strip() or '（无）'}\n")
+                entry = f"先读 {Path(info.name).name}（PR 标题和描述），再" + entry[1:]
             prompt = build_prompt(
-                f"请用 Read 分段读取 {Path(patch.name).name}（补丁）和 {Path(manifest.name).name}（变更文件）",
+                entry,
                 ws.diff_truncated or ws.manifest_truncated, prompt_template,
             )
             run = await run_review(ws.path, prompt, model=model, max_turns=max_turns,

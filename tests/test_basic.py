@@ -626,6 +626,32 @@ class AgentTest(unittest.TestCase):
             workdir.mkdir()
             asyncio.run(scenario(workdir))
 
+    def test_pipeline_passes_pr_title_and_description_through_a_file(self):
+        from hermit_review.agent import AgentRun
+        from hermit_review import review_pull_request, PullRequest, Workspace
+
+        async def scenario(workdir):
+            async def review(path, prompt, **_):
+                self.assertNotIn("TITLE_PAYLOAD", prompt)
+                self.assertNotIn("BODY_PAYLOAD", prompt)
+                info = next(path.glob("hermit-pr-*.md"))
+                self.assertIn(info.name, prompt)
+                self.assertIn("TITLE_PAYLOAD", info.read_text())
+                self.assertIn("BODY_PAYLOAD", info.read_text())
+                return AgentRun(text='{"summary": "ok", "findings": []}')
+
+            ws = Workspace(workdir, "abc", "def", "PATCH_PAYLOAD", False)
+            pr = PullRequest("test#1", "1", "https://example.invalid/test", "head", "base",
+                             title="TITLE_PAYLOAD", description="BODY_PAYLOAD")
+            with patch("hermit_review.pipeline.checkout", AsyncMock(return_value=ws)), \
+                    patch("hermit_review.agent.run_review", review):
+                outcome = await review_pull_request(pr)
+            self.assertIsNotNone(outcome.review)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp, "workspace")
+            workdir.mkdir()
+            asyncio.run(scenario(workdir))
 
 
 if __name__ == "__main__":

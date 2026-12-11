@@ -17,6 +17,7 @@ class PullRequest:
     title: str = ""
     source_repo_url: str | None = None  # 跨仓 Fork；空值表示从目标仓抓取
     source_ref: str | None = None       # 可用目标仓暴露的 PR 引用，必须是完整 refs/...
+    description: str = ""               # PR 描述；和标题一起写成文件交给模型，不进提示词
 
 
 class Platform(Protocol):
