@@ -1,46 +1,23 @@
-"""评审的补丁视图和问题清单。
+"""评审的补丁视图：把补丁按文件拆开，写成多个文件让模型用自带的 Read 逐个读。
 
-小模型一次读完整份补丁、最后凭记忆汇总时，容易漏掉早先看到的问题，或者越复述越不敢报。
-这里把补丁按文件拆成多个文件，让模型用自带的 Read 逐个读（Read 会注明读到第几行、共多少行）；
-问题一发现就用 record_finding 记进清单，清单由代码保存，最终报告直接用它生成，撤回必须给出证据。
+小模型一次读完整份补丁，后面的细节很容易被冲掉；按文件读、一轮只读一个（agent 里有限制），
+注意力更集中。Read 会注明读到第几行、文件共多少行。
 
-补丁不走自定义工具返回：CodeBuddy CLI 会把 MCP 工具结果整体序列化成 JSON 字符串交给模型，
-换行和引号全被转义，小模型读 diff 会很吃力。自定义工具只用来记账，返回内容都很短。
+补丁不经自定义 MCP 工具返回：CodeBuddy CLI 会把 MCP 工具结果整体序列化成 JSON 字符串交给模型，
+换行和引号全被转义，小模型读 diff 会很吃力。
+（曾经试过用 record_finding/retract_finding 工具让模型边看边记，内网小模型用不好，已移除，见 git 历史。）
 """
 
 from __future__ import annotations
 
-import json
-import logging
 import re
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
-log = logging.getLogger(__name__)
-
-SERVER_NAME = "hermit"
-TOOL_PREFIX = f"mcp__{SERVER_NAME}__"
 LINE_CHARS = 500   # 补丁里单行超长时截断，防止压缩代码之类撑爆上下文
 # 补丁和清单放在 .git 下：Grep（ripgrep）不搜 .git，不会把补丁当成仓库代码搜出来。
 FILES_DIR = ".git/hermit-review"
-SEVERITIES = ("high", "medium", "low", "unverified")
-# 轮数用完以后仍然允许调用：只记账，不读内容。
-LEDGER_TOOLS = frozenset({TOOL_PREFIX + "record_finding", TOOL_PREFIX + "retract_finding"})
 
 _HEADER = re.compile(r"^diff --git (\"?)a/(.+?)\1 (\"?)b/(.+?)\3$")
-
-
-@dataclass
-class LedgerEntry:
-    id: str
-    severity: str
-    file: str
-    line: int | None
-    title: str
-    detail: str
-    suggestion: str
-    retracted_reason: str | None = None
 
 
 def _unquote(path: str) -> str:
@@ -87,7 +64,7 @@ def _clip(line: str) -> str:
 
 
 class ReviewSession:
-    """一次评审的补丁视图和问题清单。工具函数直接读写这里的状态。"""
+    """一次评审的补丁视图。"""
 
     def __init__(self, patch: str, manifest: str = "", *, patch_truncated: bool = False,
                  manifest_truncated: bool = False):
@@ -95,9 +72,6 @@ class ReviewSession:
         self.patch_truncated = patch_truncated
         self.manifest = _manifest_paths(manifest)
         self.manifest_truncated = manifest_truncated
-        self.entries: list[LedgerEntry] = []
-
-    # ---------- 补丁 ----------
 
     def write_files(self, root: Path) -> str:
         """把补丁按文件写到 root/FILES_DIR 下，返回改动清单文件的相对路径。"""
@@ -119,107 +93,3 @@ class ReviewSession:
             lines.append("\n（补丁超出上限被截断，最后一个文件的 diff 可能不完整。）")
         (base / "files.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
         return f"{FILES_DIR}/files.txt"
-
-    # ---------- 问题清单 ----------
-
-    def active(self) -> list[LedgerEntry]:
-        return [entry for entry in self.entries if entry.retracted_reason is None]
-
-    def ledger_text(self) -> str:
-        # 结果会被 CLI 转成 JSON 字符串，写成一行，避免满屏的 \n。
-        active = self.active()
-        if not active:
-            return "当前清单为空。"
-        items = []
-        for entry in active:
-            where = f"{entry.file}:{entry.line}" if entry.line else entry.file
-            items.append(f"{entry.id} [{entry.severity}] {where} {entry.title}")
-        return f"当前清单共 {len(active)} 条：" + "；".join(items)
-
-    def record(self, args: dict[str, Any]) -> tuple[str, bool]:
-        severity = str(args.get("severity") or "").strip().lower()
-        title = str(args.get("title") or "").strip()
-        if severity not in SEVERITIES:
-            return f"severity 只能是 {' / '.join(SEVERITIES)}。", True
-        if not title:
-            return "title 不能为空。", True
-        line = args.get("line")
-        try:
-            line = int(line) if line not in (None, "") else None
-        except (TypeError, ValueError):
-            line = None
-        entry = LedgerEntry(
-            id=f"F{len(self.entries) + 1}", severity=severity,
-            file=_strip_side(str(args.get("file") or "")), line=line if line and line > 0 else None,
-            title=title, detail=str(args.get("detail") or "").strip(),
-            suggestion=str(args.get("suggestion") or "").strip(),
-        )
-        self.entries.append(entry)
-        return f"已记录 {entry.id}。{self.ledger_text()}", False
-
-    def retract(self, args: dict[str, Any]) -> tuple[str, bool]:
-        finding_id = str(args.get("id") or "").strip().upper()
-        evidence = str(args.get("evidence") or "").strip()
-        entry = next((e for e in self.entries if e.id == finding_id), None)
-        if entry is None or entry.retracted_reason is not None:
-            return f"清单里没有可撤回的 {finding_id}。{self.ledger_text()}", True
-        if len(evidence) < 10:
-            return ("撤回必须写明证据：读到了哪个文件哪几行、为什么说明它不成立。"
-                    "只是不确定的话不要撤回，保持原样或另记一条 unverified。"), True
-        entry.retracted_reason = evidence
-        return f"已撤回 {entry.id}。{self.ledger_text()}", False
-
-    # ---------- 注册给 CLI ----------
-
-    @staticmethod
-    def _unwrap(args: Any, field: str) -> dict[str, Any]:
-        """不同 CLI 版本传参的包法可能不同：外面多包一层，或者整个参数是 JSON 字符串。"""
-        for _ in range(3):
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except ValueError:
-                    return {}
-            elif isinstance(args, dict) and field not in args and len(args) == 1:
-                args = next(iter(args.values()))
-            else:
-                break
-        return args if isinstance(args, dict) else {}
-
-    def mcp_server(self):
-        from codebuddy_agent_sdk import CallToolResult, create_sdk_mcp_server, tool
-
-        # 返回值标成 CallToolResult：@tool 的类型签名要求这个，写 dict 的话 IDE 会报类型错误（运行不受影响）。
-        def reply(result: tuple[str, bool]) -> CallToolResult:
-            text, is_error = result
-            out: CallToolResult = {"content": [{"type": "text", "text": text}]}
-            if is_error:
-                out["isError"] = True
-            return out
-
-        @tool("record_finding",
-              "发现一个问题就立刻记录一条，不要等到最后。返回当前完整清单。最终报告直接由这份清单生成。",
-              {"properties": {
-                  "severity": {"type": "string", "enum": list(SEVERITIES),
-                               "description": "high/medium/low 为已确认；没能完全确认的用 unverified"},
-                  "file": {"type": "string", "description": "相对仓库根目录的路径"},
-                  "line": {"type": "integer", "description": "行号，不确定可省略"},
-                  "title": {"type": "string", "description": "一句话说明问题"},
-                  "detail": {"type": "string", "description": "触发条件、后果，以及怎么核实的；unverified 写明还缺什么证据"},
-                  "suggestion": {"type": "string", "description": "建议怎么改"},
-              }, "required": ["severity", "file", "title", "detail"]})
-        async def record_finding(args: dict[str, Any]) -> CallToolResult:
-            log.debug("record_finding 收到参数：%s", json.dumps(args, ensure_ascii=False, default=str)[:500])
-            return reply(self.record(self._unwrap(args, "severity")))
-
-        @tool("retract_finding",
-              "撤回清单里的一条。只有读到了能证明它不成立的新证据时才能撤回，并写明证据；只是不确定的话不要撤回。",
-              {"properties": {
-                  "id": {"type": "string", "description": "要撤回的编号，例如 F2"},
-                  "evidence": {"type": "string", "description": "证明它不成立的证据：哪个文件哪几行、为什么"},
-              }, "required": ["id", "evidence"]})
-        async def retract_finding(args: dict[str, Any]) -> CallToolResult:
-            log.debug("retract_finding 收到参数：%s", json.dumps(args, ensure_ascii=False, default=str)[:500])
-            return reply(self.retract(self._unwrap(args, "id")))
-
-        return create_sdk_mcp_server(SERVER_NAME, tools=[record_finding, retract_finding])

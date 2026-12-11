@@ -13,7 +13,7 @@ from typing import Any, TYPE_CHECKING
 from .logs import current_context, new_review_id, review_context
 from .platforms.base import PullRequest
 from .prompt import DEFAULT_PROMPT, build_prompt
-from .result import SEVERITY_ORDER, Finding, Review, parse_final, render_markdown
+from .result import Review, parse_review, render_markdown
 from .tools import FILES_DIR, ReviewSession
 from .workspace import DEFAULT_PROTOCOLS, checkout
 
@@ -75,32 +75,20 @@ async def review_pull_request(pr: PullRequest, *, git_username: str | None = Non
                                        timeout=timeout, base_options=base_options, on_step=on_step,
                                        session=session)
             except asyncio.TimeoutError:
-                # 超时也不丢清单：已经记下的问题照常出报告，标明没有正常结束。
-                run = AgentRun(text="", is_error=True)
+                run = AgentRun(text="", is_error=True)  # 超时按未完成处理，不让整个脚本崩掉
         finally:
             ws.cleanup()
 
-        final = parse_final(run.text) if run.text else Review(summary="")
-        findings = [Finding(e.severity, e.file, e.line, e.title, e.detail, e.suggestion) for e in session.active()]
-        recorded = {(f.file, f.line, f.title) for f in findings}
-        # 模型没按要求用工具、直接写进最终 JSON 的，也收下。
-        findings += [f for f in final.findings if (f.file, f.line, f.title) not in recorded]
-        findings.sort(key=lambda f: SEVERITY_ORDER[f.severity])
-        retracted = [e for e in session.entries if e.retracted_reason is not None]
-        if run.is_error and not findings:
-            log.warning("评审未完成：模型没有正常结束，清单里没有有效问题（共记录 %d 条，撤回 %d 条）",
-                        len(session.entries), len(retracted))
-            review, markdown = None, "AI 评审未完成，无法给出结论。请重试。"
-        else:
-            summary = final.summary
+        try:
             if run.is_error:
-                summary = "评审没有正常结束，以下是过程中已经记录的问题。" + (f"\n\n{summary}" if summary else "")
-            review = Review(summary=summary, findings=findings)
+                raise ValueError("模型未成功完成评审")
+            review = parse_review(run.text)
             markdown = render_markdown(review, ws.head_sha, partial=ws.diff_truncated or ws.manifest_truncated)
-            log.info("评审完成：%d 个问题（%s），撤回 %d 条", len(findings),
-                     ", ".join(f"{f.severity}:{f.file}" for f in findings) or "无", len(retracted))
-            for entry in retracted:
-                log.info("已撤回 %s %s：%s", entry.id, entry.title, (entry.retracted_reason or "")[:300])
+            log.info("评审完成：%d 个问题（%s）", len(review.findings),
+                     ", ".join(f"{f.severity}:{f.file}" for f in review.findings) or "无")
+        except ValueError as exc:
+            log.warning("评审未完成：%s", exc)
+            review, markdown = None, "AI 评审未完成，无法给出结论。请重试。"
         duration = round(time.monotonic() - started, 2)
         log.info("评审结束，总用时 %.1fs", duration)
         return ReviewOutcome(head_sha=ws.head_sha, review=review, markdown=markdown,

@@ -22,7 +22,7 @@ from codebuddy_agent_sdk import (
 )
 from codebuddy_agent_sdk.transport import SubprocessTransport
 
-from .tools import FILES_DIR, LEDGER_TOOLS, TOOL_PREFIX, ReviewSession
+from .tools import FILES_DIR, ReviewSession
 
 log = logging.getLogger(__name__)
 
@@ -30,7 +30,7 @@ READ_ONLY_TOOLS = ["Read", "Grep", "Glob"]
 DENIED_TOOLS = ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit",
                 "WebFetch", "WebSearch", "Task", "Agent"]
 PATH_KEYS = ("file_path", "path", "notebook_path")
-# 带 ReviewSession 时：问题清单走自定义工具，自带工具留 Read（限行数）、Grep、Glob。
+# 带 ReviewSession 时：补丁按文件放在仓库里用 Read 读；Read 限行数，另留 Grep、Glob。
 # Glob 不能去掉：模型习惯性会调，有的 CLI 版本遇到工具集里没有的工具会直接中止整次执行。
 SESSION_BUILTIN_TOOLS = ["Read", "Grep", "Glob"]
 SESSION_READ_LIMIT = 500
@@ -43,8 +43,6 @@ GRACE_TURNS = 3
 CLI_TURNS_FACTOR = 4
 FINAL_NOTICE = ("工具轮数已用完，工具已停用。不要再调用任何工具，下一次回复直接按要求输出最终 JSON："
                 "只根据已经读到的内容下结论，没能确认的问题标为 unverified。")
-SESSION_FINAL_NOTICE = ("工具轮数已用完，读取类工具已停用。还没记录的问题现在立刻用 record_finding 记下"
-                        "（没能确认的标 unverified），然后按要求输出最终 JSON 结束。")
 
 
 @dataclass
@@ -118,8 +116,6 @@ def make_path_guard(root: Path, on_deny: DenyCallback | None = None, *,
         if tool_name not in allowed:
             return await deny(tool_name, tool_input, f"评审时不允许使用 {tool_name}")
         updated = dict(tool_input)
-        if tool_name.startswith(TOOL_PREFIX):
-            return PermissionResultAllow(updated_input=updated)  # 自定义工具在自己的实现里校验参数
         for key in PATH_KEYS:
             value = tool_input.get(key)
             if value is None:
@@ -151,8 +147,8 @@ def make_path_guard(root: Path, on_deny: DenyCallback | None = None, *,
             if reads[key] > REPEAT_READ_LIMIT:
                 return await deny(tool_name, tool_input,
                                   f"这一段（offset={offset}，limit={updated['limit']}）已经读过 {reads[key] - 1} 次，"
-                                  "内容不会变。要看后面的内容请增大 offset；这个文件看完了就把发现的问题用 "
-                                  "record_finding 记下，然后去看下一个文件。")
+                                  "内容不会变。要看后面的内容请增大 offset；这个文件看完了就写下分析，"
+                                  "然后去看下一个文件。")
         return PermissionResultAllow(updated_input=updated)
 
     return guard
@@ -207,22 +203,19 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
         await record("denied", tool=tool_name, input=tool_input, reason=reason)
 
     if session is None:
-        builtin, mcp_servers, notice = list(READ_ONLY_TOOLS), {}, FINAL_NOTICE
+        builtin = list(READ_ONLY_TOOLS)
         guard = make_path_guard(workdir, on_deny)
     else:
-        server = session.mcp_server()
-        names = frozenset(TOOL_PREFIX + name for name in server["server"].tools)
-        builtin, mcp_servers, notice = list(SESSION_BUILTIN_TOOLS), {server["name"]: server}, SESSION_FINAL_NOTICE
-        guard = make_path_guard(workdir, on_deny, allowed=frozenset(builtin) | names,
-                                read_limit=SESSION_READ_LIMIT)
+        builtin = list(SESSION_BUILTIN_TOOLS)
+        guard = make_path_guard(workdir, on_deny, allowed=frozenset(builtin), read_limit=SESSION_READ_LIMIT)
 
     patch_turn: dict[str, Any] = {"turn": None, "path": None}
 
     async def budgeted(tool_name, tool_input, options):
-        if turn >= max_turns and tool_name not in LEDGER_TOOLS:
+        if turn >= max_turns:
             log.info("[第%d步] 轮数用完，拒绝 %s，要求出结论", turn, tool_name)
             await record("denied", tool=tool_name, input=tool_input, reason="budget")
-            return PermissionResultDeny(message=notice)
+            return PermissionResultDeny(message=FINAL_NOTICE)
         if session is not None and tool_name == "Read":
             # 补丁一轮只读一个文件：一口气全读进来，就又回到了"一次塞满、看了也记不住"。
             path = str(tool_input.get("file_path") or "").replace("\\", "/")
@@ -230,7 +223,7 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                 name = path.rsplit("/", 1)[-1]
                 if patch_turn["turn"] == turn and patch_turn["path"] != name:
                     reason = (f"补丁要一个文件一个文件地看：这一轮已经在读 {patch_turn['path']}。先把它分析完"
-                              "（写几句分析，有问题用 record_finding 记下），下一轮再读下一个补丁。"
+                              "（写下这个文件改了什么、哪里可能出错），下一轮再读下一个补丁。"
                               "仓库里的其他文件可以并行读。")
                     log.info("[第%d步] 拒绝同一轮读第二个补丁 %s", turn, name)
                     await record("denied", tool=tool_name, input=tool_input, reason="one_patch_per_turn")
@@ -270,7 +263,7 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
         agents=None,
         persist_session=False,
         setting_sources=[],
-        mcp_servers=mcp_servers,
+        mcp_servers={},
         env=env,
         extra_args={**base_options.extra_args, "strict-mcp-config": None, "no-plugin-management": None},
         stderr=None,
@@ -330,9 +323,6 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                             lines = body.count("\n") + 1 if body else 0
                             log.debug("[第%d步] %s 返回 %d 行 %d 字%s", turn, name, lines, len(body),
                                       "（出错）" if block.is_error else "")
-                            if name in LEDGER_TOOLS:  # 记账结果很短又关键，直接打全文
-                                log.info("[第%d步] %s 返回%s：%s", turn, name.removeprefix(TOOL_PREFIX),
-                                         "（出错）" if block.is_error else "", _short(body, 600))
                             await record("tool_result", id=block.tool_use_id, tool=name,
                                          is_error=bool(block.is_error), chars=len(body), lines=lines,
                                          preview=_short(body, TRACE_RESULT_PREVIEW))

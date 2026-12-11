@@ -89,7 +89,7 @@ class ResultTest(unittest.TestCase):
     def test_prompt_keeps_braces(self):
         prompt = build_prompt("+ x = {1: 2}")
         self.assertIn("+ x = {1: 2}", prompt)
-        self.assertIn('{"summary": ', prompt)
+        self.assertIn('"findings"', prompt)
 
 
 class QueueTest(unittest.TestCase):
@@ -653,12 +653,11 @@ class AgentTest(unittest.TestCase):
             workdir.mkdir()
             asyncio.run(scenario(workdir))
 
-    def test_pipeline_keeps_ledger_when_agent_times_out(self):
+    def test_pipeline_reports_unfinished_when_agent_times_out(self):
         from hermit_review import review_pull_request, PullRequest, Workspace
 
         async def scenario(workdir):
-            async def review(path, prompt, *, session, **_):
-                session.record({"severity": "high", "file": "x.py", "line": 3, "title": "记下的问题", "detail": "d"})
+            async def review(*_args, **_kwargs):
                 raise asyncio.TimeoutError
 
             ws = Workspace(workdir, "abc", "def", "diff --git a/x.py b/x.py\n+++ b/x.py\n+y", False)
@@ -666,9 +665,8 @@ class AgentTest(unittest.TestCase):
             with patch("hermit_review.pipeline.checkout", AsyncMock(return_value=ws)), \
                     patch("hermit_review.agent.run_review", review):
                 outcome = await review_pull_request(pr)
-            self.assertIsNotNone(outcome.review)
-            self.assertIn("记下的问题", outcome.markdown)
-            self.assertIn("没有正常结束", outcome.markdown)
+            self.assertIsNone(outcome.review)
+            self.assertIn("未完成", outcome.markdown)
 
         with tempfile.TemporaryDirectory() as tmp:
             workdir = Path(tmp, "workspace")
@@ -704,31 +702,14 @@ class ReviewSessionTest(unittest.TestCase):
             self.assertIn("被截断", listing)
             self.assertIn("+y", (root / ".git/hermit-review/diff/001.patch").read_text())
 
-    def test_ledger_requires_evidence_to_retract(self):
-        from hermit_review.tools import ReviewSession
-        session = ReviewSession("")
-        self.assertTrue(session.record({"severity": "bogus", "title": "t"})[1])
-        text, error = session.record({"severity": "HIGH", "file": "b/x.py", "line": "12", "title": "坏了",
-                                      "detail": "d"})
-        self.assertFalse(error)
-        self.assertIn("F1 [high] x.py:12 坏了", text)
-        session.record({"severity": "unverified", "file": "y.py", "title": "可能坏了", "detail": "d"})
-        self.assertTrue(session.retract({"id": "F2", "evidence": "不确定"})[1])
-        self.assertEqual(len(session.active()), 2)
-        text, error = session.retract({"id": "f2", "evidence": "读了 y.py 第 3-9 行，调用前已校验"})
-        self.assertFalse(error)
-        self.assertEqual([e.id for e in session.active()], ["F1"])
-        self.assertTrue(session.retract({"id": "F2", "evidence": "再撤回一次也不行的证据"})[1])
-
-    def test_guard_clamps_read_and_allows_ledger_after_budget(self):
+    def test_guard_clamps_read_and_stops_repeats(self):
         try:
             from hermit_review.agent import make_path_guard
         except ImportError:
             self.skipTest("没装 codebuddy-agent-sdk")
-        from hermit_review.tools import TOOL_PREFIX
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            guard = make_path_guard(root, allowed=frozenset({"Read", "Grep", TOOL_PREFIX + "record_finding"}),
+            guard = make_path_guard(root, allowed=frozenset({"Read", "Grep"}),
                                     read_limit=200)
             for given, expected in ((None, 200), (50, 50), (5000, 200)):
                 args = {"file_path": "a.txt"} if given is None else {"file_path": "a.txt", "limit": given}
@@ -740,8 +721,6 @@ class ReviewSessionTest(unittest.TestCase):
             self.assertIn("offset", denied.message)
             moved = asyncio.run(guard("Read", {"file_path": "a.txt", "offset": 201}, None))
             self.assertEqual(type(moved).__name__, "PermissionResultAllow")
-            decision = asyncio.run(guard(TOOL_PREFIX + "record_finding", {"file": "../x"}, None))
-            self.assertEqual(decision.updated_input, {"file": "../x"})
             self.assertEqual(type(asyncio.run(guard("Glob", {"pattern": "*"}, None))).__name__, "PermissionResultDeny")
 
 
