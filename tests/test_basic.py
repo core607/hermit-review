@@ -86,6 +86,17 @@ class ResultTest(unittest.TestCase):
         self.assertLessEqual(len(body), MAX_COMMENT_CHARS)
         self.assertIn("已截断", body)
 
+    def test_failure_comment_hides_details(self):
+        from hermit_review.pipeline import ReviewIncomplete, failure_comment
+        self.assertIn("评审超时", failure_comment(ReviewIncomplete("timeout")))
+        self.assertIn("格式不对", failure_comment(ReviewIncomplete("parse_error")))
+        self.assertIn("模型调用出错", failure_comment(ReviewIncomplete("cli_error:error_during_execution")))
+        git_comment = failure_comment(GitError("git clone 失败：fatal: could not read Username for 'https://git.internal'"))
+        self.assertIn("拉取代码失败", git_comment)
+        self.assertNotIn("git.internal", git_comment)
+        self.assertIn("服务内部错误", failure_comment(KeyError("secret-path")))
+        self.assertNotIn("secret-path", failure_comment(KeyError("secret-path")))
+
     def test_prompt_keeps_braces(self):
         prompt = build_prompt("+ x = {1: 2}")
         self.assertIn("+ x = {1: 2}", prompt)
@@ -260,6 +271,34 @@ class QueueTest(unittest.TestCase):
             self.assertEqual(errors, [(failed.review_id, ValueError)])
             self.assertTrue(q.submit(Job("r#1", "bad", None, sequence=2)))
             await q.stop()
+
+        asyncio.run(scenario())
+
+    def test_failed_review_can_be_resubmitted_and_duplicates_are_logged(self):
+        from hermit_review.pipeline import ReviewIncomplete
+
+        async def scenario():
+            calls = []
+
+            async def handler(job):
+                calls.append(job.head_sha)
+                if job.head_sha == "bad" and calls.count("bad") == 1:
+                    raise ReviewIncomplete("parse_error")
+
+            q = ReviewQueue(handler)
+            q.start()
+            self.assertTrue(q.submit(Job("r#1", "bad", None)))
+            self.assertTrue(q.submit(Job("r#2", "good", None)))
+            with self.assertLogs("hermit_review.review_queue", logging.ERROR):
+                await q.join()
+            # 失败的提交可以原样再提交；成功过的提交再来就是重复，并且留下日志。
+            self.assertTrue(q.submit(Job("r#1", "bad", None)))
+            with self.assertLogs("hermit_review.review_queue", logging.INFO) as logs:
+                self.assertFalse(q.submit(Job("r#2", "good", None)))
+            self.assertTrue(any("重复" in line for line in logs.output))
+            await q.join()
+            await q.stop()
+            self.assertEqual(calls, ["bad", "good", "bad"])
 
         asyncio.run(scenario())
 
@@ -672,6 +711,97 @@ class AgentTest(unittest.TestCase):
             workdir = Path(tmp, "workspace")
             workdir.mkdir()
             asyncio.run(scenario(workdir))
+
+    def test_failure_reasons_are_recorded_and_logged(self):
+        from hermit_review.agent import run_review
+        from codebuddy_agent_sdk import AssistantMessage, ErrorMessage, ResultMessage, TextBlock
+
+        failed_result = ResultMessage(subtype="error_during_execution", duration_ms=1, duration_api_ms=1,
+                                      is_error=True, num_turns=1, session_id="s", errors=["upstream 500: boom"])
+        cases = [([], "no_result", None), ([ErrorMessage(error="socket closed")], "stream_error", "socket closed"),
+                 ([failed_result], "cli_error:error_during_execution", "upstream 500: boom")]
+
+        async def scenario(workdir):
+            for terminal, reason, detail in cases:
+                async def messages():
+                    yield AssistantMessage(content=[TextBlock(text='{"findings": []}')], model="test")
+                    for message in terminal:
+                        yield message
+
+                @asynccontextmanager
+                async def stream(*_):
+                    yield messages()
+
+                with patch("hermit_review.agent._review_messages", stream), \
+                        self.assertLogs("hermit_review.agent", logging.INFO) as logs:
+                    run = await run_review(workdir, "review test")
+                self.assertTrue(run.is_error)
+                self.assertEqual(run.error, reason)
+                if detail:
+                    self.assertTrue(any(detail in line for line in logs.output), logs.output)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(Path(tmp)))
+
+    def _run_pipeline(self, results, **kwargs):
+        """results 依次是每次 run_review 的返回值（AgentRun）或要抛的异常。返回 (outcome, 调用次数, 日志)。"""
+        from hermit_review import review_pull_request, PullRequest, Workspace
+
+        calls = []
+
+        async def review(*_args, **_kwargs):
+            result = results[len(calls)]
+            calls.append(result)
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+        async def scenario(workdir):
+            ws = Workspace(workdir, "abc", "def", "PATCH_PAYLOAD", False)
+            pr = PullRequest("test#1", "1", "https://example.invalid/test", "head", "base")
+            with patch("hermit_review.pipeline.checkout", AsyncMock(return_value=ws)), \
+                    patch("hermit_review.agent.run_review", review), \
+                    self.assertLogs("hermit_review.pipeline", logging.INFO) as logs:
+                outcome = await review_pull_request(pr, **kwargs)
+            return outcome, logs.output
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp, "workspace")
+            workdir.mkdir()
+            outcome, logs = asyncio.run(scenario(workdir))
+        return outcome, len(calls), logs
+
+    def test_pipeline_retries_agent_error_once(self):
+        from hermit_review.agent import AgentRun
+        ok = AgentRun(text='{"summary": "ok", "findings": []}')
+        outcome, calls, logs = self._run_pipeline([AgentRun(text="", is_error=True, error="stream_error"), ok])
+        self.assertEqual(calls, 2)
+        self.assertIsNotNone(outcome.review)
+        self.assertIsNone(outcome.error)
+        self.assertEqual(outcome.attempts, 2)
+        self.assertTrue(any("stream_error" in line for line in logs))
+
+    def test_pipeline_retries_unparseable_output_and_logs_why(self):
+        from hermit_review.agent import AgentRun
+        bad = AgentRun(text="我觉得这个 PR 挺好的")
+        outcome, calls, logs = self._run_pipeline([bad, bad])
+        self.assertEqual(calls, 2)
+        self.assertIsNone(outcome.review)
+        self.assertEqual(outcome.error, "parse_error")
+        self.assertIn("格式不对", outcome.markdown)
+        self.assertTrue(any("输出解析失败" in line and "挺好的" in line for line in logs))
+
+    def test_pipeline_does_not_retry_timeouts_or_turn_limits(self):
+        from hermit_review.agent import AgentRun
+        ok = AgentRun(text='{"summary": "ok", "findings": []}')
+        outcome, calls, _ = self._run_pipeline([asyncio.TimeoutError(), ok])
+        self.assertEqual((calls, outcome.error), (1, "timeout"))
+        self.assertIn("评审超时", outcome.markdown)
+        outcome, calls, _ = self._run_pipeline([AgentRun(text="", is_error=True, error="turn_limit"), ok])
+        self.assertEqual((calls, outcome.error), (1, "turn_limit"))
+        outcome, calls, _ = self._run_pipeline([AgentRun(text="", is_error=True, error="stream_error"), ok],
+                                               attempts=1)
+        self.assertEqual((calls, outcome.error), (1, "stream_error"))
 
 
 if __name__ == "__main__":

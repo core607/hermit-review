@@ -34,6 +34,26 @@ tests/test_basic.py       离线测试：python -m unittest discover -s tests
 - 模型输出发成评论前会打断 @（防止 @ 到真人），超长截断。
 - 发评论前由调用方决定是否真的发（DRY_RUN），pipeline 本身不写任何东西。
 
+## 失败处理
+
+- 拉代码失败抛 `GitError`，不重试（多半是令牌、地址、权限的问题，重跑也一样）。
+- agent 出错或输出解析不了，会在同一个工作区里自动再跑一次（`attempts=2`）；超时和轮数用完不重试。原因记在 `ReviewOutcome.error`，日志里有具体报错和输出开头。
+- 评审没出结果时，handler 要抛异常，队列才会记成失败：同一个提交之后可以重新提交，`on_failure` 也会被调用。成功评审过的提交再来会被当成重复，日志里有一行「重复或过时的请求，已跳过」。去重只记在进程内存里，重启就清空。
+- `failure_comment(error)` 给出可以发到 PR 上的失败说明，只说大类（超时、格式不对、拉取代码失败……），不带具体报错。
+
+```python
+async def handle(job):
+    outcome = await review_pull_request(job.payload, ...)
+    if outcome.review is None:
+        raise ReviewIncomplete(outcome.error)
+    await post_comment(job.payload, outcome.markdown)
+
+async def on_failure(job, error):
+    await post_comment(job.payload, failure_comment(error))
+
+queue = ReviewQueue(handle, on_failure=on_failure)
+```
+
 ## 日志
 
 ```python

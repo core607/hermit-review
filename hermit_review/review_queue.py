@@ -69,7 +69,17 @@ class ReviewQueue:
             history.popitem(last=False)
 
     def submit(self, job: Job) -> bool:
-        """重复或过时返回 False；满载抛 QueueFull；stop 后拒绝接单。"""
+        """重复或过时返回 False；满载抛 QueueFull；stop 后拒绝接单。
+
+        去重只记在本进程内存里：成功评审过的提交不会再评；handler 抛异常（失败）的提交可以重新提交。
+        """
+        accepted = self._submit(job)
+        if not accepted:
+            with review_context(job.review_id, job.pr_key, job.head_sha):
+                log.info("重复或过时的请求，已跳过")
+        return accepted
+
+    def _submit(self, job: Job) -> bool:
         if self._closed:
             raise RuntimeError("队列已关闭")
         pr = job.pr_key

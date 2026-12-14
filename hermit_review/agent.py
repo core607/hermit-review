@@ -42,6 +42,9 @@ class AgentRun:
     text: str = field(repr=False)
     num_turns: int | None = None
     is_error: bool = False
+    # 失败原因（给日志和调用方判断能否重试用）：timeout、turn_limit、no_result、
+    # assistant_error、stream_error、cli_error:<subtype>、sdk_error:<异常类名>
+    error: str | None = None
     duration_s: float = 0.0
     usage: Any = None
     cost_usd: float | None = None
@@ -50,6 +53,11 @@ class AgentRun:
     @property
     def tool_calls(self) -> list[dict[str, Any]]:
         return [s for s in self.steps if s["kind"] == "tool_call"]
+
+    def fail(self, reason: str) -> None:
+        """标记失败；只保留第一个原因，后面的多半是它引起的。"""
+        self.is_error = True
+        self.error = self.error or reason
 
 
 StepCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
@@ -240,7 +248,7 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                         if turn > max_turns + GRACE_TURNS:
                             log.warning("超过 %d 轮仍未收尾，主动结束", max_turns + GRACE_TURNS)
                             await record("error", error="turn_limit")
-                            run.is_error = True
+                            run.fail("turn_limit")
                             break
                     texts = []
                     for block in message.content:
@@ -261,9 +269,9 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                     elif texts:
                         last_text = "".join(texts)
                     if message.error:
-                        run.is_error = True
-                        log.warning("[第%d步] 模型返回错误", turn)
-                        await record("error", error="assistant_error")
+                        run.fail("assistant_error")
+                        log.warning("[第%d步] 模型返回错误：%s", turn, _short(str(message.error), 500))
+                        await record("error", error="assistant_error", detail=str(message.error))
                 elif isinstance(message, UserMessage) and isinstance(message.content, list):
                     for block in message.content:
                         if isinstance(block, ToolResultBlock):
@@ -280,27 +288,29 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
                     log.debug("系统消息 %s %s", message.subtype,
                               json.dumps(message.data, ensure_ascii=False, default=str)[:300])
                 elif isinstance(message, ErrorMessage):
-                    run.is_error = True
-                    await record("error", error="stream_error")
+                    run.fail("stream_error")
+                    log.warning("CLI 报错：%s", _short(str(message.error), 500))
+                    await record("error", error="stream_error", detail=str(message.error))
                     break
                 elif isinstance(message, ResultMessage):
                     finished = True
                     run.num_turns = message.num_turns
-                    run.is_error |= message.is_error or bool(message.errors)
+                    if message.is_error or message.errors:
+                        run.fail(f"cli_error:{message.subtype}")
+                        log.warning("agent 报错：subtype=%s errors=%s", message.subtype,
+                                    _short("; ".join(map(str, message.errors or [])), 500) or "（无）")
                     run.usage = message.usage
                     run.cost_usd = message.total_cost_usd
                     if message.result:
                         run.text = message.result
-                    if message.errors:
-                        log.warning("agent 报错")
 
     try:
         await asyncio.wait_for(consume(), timeout)
     except CodeBuddySDKError as exc:
-        run.is_error = True
-        log.warning("SDK 评审失败：%s subtype=%s errors=%s", type(exc).__name__,
-                    getattr(exc, "subtype", None), getattr(exc, "errors", None))
-        await record("error", error=type(exc).__name__)
+        run.fail(f"sdk_error:{type(exc).__name__}")
+        log.warning("SDK 评审失败：%s %s subtype=%s", type(exc).__name__, _short(str(exc), 500),
+                    getattr(exc, "subtype", None))
+        await record("error", error=type(exc).__name__, detail=str(exc))
     except asyncio.TimeoutError:
         log.error("agent 超时（%ss），已进行 %d 步、调用工具 %d 次",
                   timeout, turn, len(run.tool_calls))
@@ -308,12 +318,13 @@ async def run_review(workdir: Path, prompt: str, *, model: str | None = None,
     except asyncio.CancelledError:
         log.info("agent 被取消，已进行 %d 步", turn)
         raise
-    run.is_error |= not finished
+    if not finished:
+        run.fail("no_result")
     if not run.text and not run.is_error:
         run.text = last_text
     run.duration_s = round(time.monotonic() - started, 2)
     await record("result", text=run.text, is_error=run.is_error)
     log.info("agent 结束：%.1fs，%s 轮，调用工具 %d 次，拒绝 %d 次，出错=%s，用量=%s",
              run.duration_s, run.num_turns, len(run.tool_calls),
-             sum(1 for s in run.steps if s["kind"] == "denied"), run.is_error, run.usage)
+             sum(1 for s in run.steps if s["kind"] == "denied"), run.error or False, run.usage)
     return run
