@@ -29,6 +29,38 @@ except ImportError:
     HAS_SDK = False
 
 
+class FakeSession:
+    """代替 CLI 会话：每个参数是一次回复要吐出的消息列表；记录 send/interrupt。"""
+
+    def __init__(self, *responses):
+        self.responses_left = list(responses)
+        self.sent, self.interrupts = [], 0
+
+    def responses(self):
+        batch = self.responses_left.pop(0) if self.responses_left else []
+
+        @asynccontextmanager
+        async def stream():
+            async def gen():
+                for message in batch:
+                    yield message
+            yield gen()
+        return stream()
+
+    async def send(self, text):
+        self.sent.append(text)
+
+    async def interrupt(self):
+        self.interrupts += 1
+
+
+def fake_session(session):
+    @asynccontextmanager
+    async def factory(*_):
+        yield session
+    return factory
+
+
 def git(*args, cwd):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
                    env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
@@ -542,23 +574,81 @@ class AgentTest(unittest.TestCase):
 
         async def scenario(workdir):
             for terminal in ([], [ErrorMessage(error="test failure")]):
-                async def messages():
-                    yield AssistantMessage(content=[TextBlock(text='{"findings": []}')], model="test")
-                    for message in terminal:
-                        yield message
-
-                @asynccontextmanager
-                async def stream(*_):
-                    yield messages()
-
-                with patch("hermit_review.agent._review_messages", stream):
+                session = FakeSession([AssistantMessage(content=[TextBlock(text='{"findings": []}')], model="test"),
+                                       *terminal])
+                with patch("hermit_review.agent._review_session", fake_session(session)):
                     run = await run_review(workdir, "review test")
                 self.assertTrue(run.is_error)
 
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(Path(tmp)))
 
+    def test_budget_interrupts_and_asks_for_conclusion_in_same_session(self):
+        from hermit_review.agent import WRAP_UP_PROMPT, run_review
+        from codebuddy_agent_sdk import (AssistantMessage, ResultMessage, TextBlock, ToolResultBlock,
+                                         ToolUseBlock, UserMessage)
+
+        def tool_turn(i):
+            return [AssistantMessage(content=[ToolUseBlock(id=f"t{i}", name="Read", input={"file_path": "a.py"})],
+                                     model="test"),
+                    UserMessage(content=[ToolResultBlock(tool_use_id=f"t{i}", content="x")])]
+
+        def result(text, is_error=False):
+            return ResultMessage(subtype="error_during_execution" if is_error else "success", duration_ms=1,
+                                 duration_api_ms=1, is_error=is_error, num_turns=1, session_id="s", result=text)
+
+        # 第 3 轮还在调工具：打断，打断后的错误结束不算失败；收尾消息之后给出 JSON。
+        first = [m for i in range(3) for m in tool_turn(i)] + [result("", is_error=True)]
+        final = [AssistantMessage(content=[TextBlock(text='{"summary": "ok", "findings": []}')], model="test"),
+                 result('{"summary": "ok", "findings": []}')]
+        session = FakeSession(first, final)
+
+        async def scenario(workdir):
+            with patch("hermit_review.agent._review_session", fake_session(session)):
+                return await run_review(workdir, "review test", max_turns=3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run = asyncio.run(scenario(Path(tmp)))
+        self.assertFalse(run.is_error, run.error)
+        self.assertEqual(session.interrupts, 1)
+        self.assertEqual(session.sent, [WRAP_UP_PROMPT])
+        self.assertIn('"summary": "ok"', run.text)
+
+    def test_unusable_final_answer_gets_one_nudge(self):
+        from hermit_review.agent import NUDGE_PROMPT, run_review
+        from codebuddy_agent_sdk import AssistantMessage, ResultMessage, TextBlock
+
+        def result(text):
+            return ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False,
+                                 num_turns=1, session_id="s", result=text)
+
+        stalled = [AssistantMessage(content=[TextBlock(text="现在让我再检查一下")], model="test"),
+                   result("现在让我再检查一下")]
+        fixed = [AssistantMessage(content=[TextBlock(text="{}")], model="test"), result('{"findings": []}')]
+
+        async def scenario(workdir, session, accept):
+            with patch("hermit_review.agent._review_session", fake_session(session)):
+                return await run_review(workdir, "review test", accept_final=accept)
+
+        accept = lambda text: text.startswith("{")  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmp:
+            session = FakeSession(stalled, fixed)
+            run = asyncio.run(scenario(Path(tmp), session, accept))
+            self.assertEqual(session.sent, [NUDGE_PROMPT])
+            self.assertEqual(run.text, '{"findings": []}')
+            # 只追问一次：还不合格就原样交给调用方判断（pipeline 会记成 parse_error）。
+            session = FakeSession(stalled, stalled, fixed)
+            run = asyncio.run(scenario(Path(tmp), session, accept))
+            self.assertEqual(len(session.sent), 1)
+            self.assertFalse(run.is_error)
+            self.assertEqual(run.text, "现在让我再检查一下")
+            # 不给 accept_final 就不追问。
+            session = FakeSession(stalled, fixed)
+            asyncio.run(scenario(Path(tmp), session, None))
+            self.assertEqual(session.sent, [])
+
     def test_transport_closes_when_sdk_startup_is_cancelled(self):
+
         from hermit_review.agent import run_review
         from codebuddy_agent_sdk import CodeBuddyAgentOptions
 
@@ -723,16 +813,9 @@ class AgentTest(unittest.TestCase):
 
         async def scenario(workdir):
             for terminal, reason, detail in cases:
-                async def messages():
-                    yield AssistantMessage(content=[TextBlock(text='{"findings": []}')], model="test")
-                    for message in terminal:
-                        yield message
-
-                @asynccontextmanager
-                async def stream(*_):
-                    yield messages()
-
-                with patch("hermit_review.agent._review_messages", stream), \
+                session = FakeSession([AssistantMessage(content=[TextBlock(text='{"findings": []}')], model="test"),
+                                       *terminal])
+                with patch("hermit_review.agent._review_session", fake_session(session)), \
                         self.assertLogs("hermit_review.agent", logging.INFO) as logs:
                     run = await run_review(workdir, "review test")
                 self.assertTrue(run.is_error)

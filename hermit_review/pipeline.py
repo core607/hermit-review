@@ -56,6 +56,14 @@ def failure_comment(error: BaseException) -> str:
     return f"AI 评审这次没有完成（{reason}）。推送新的提交会重新评审；一直失败的话请联系维护者。"
 
 
+def _is_review(text: str) -> bool:
+    try:
+        parse_review(text)
+    except ValueError:
+        return False
+    return True
+
+
 def _head(text: str, limit: int = 300) -> str:
     text = text.strip()
     return text if len(text) <= limit else text[:limit] + f"…（共 {len(text)} 字）"
@@ -129,7 +137,8 @@ async def review_pull_request(pr: PullRequest, *, git_username: str | None = Non
             for attempt in range(1, attempts + 1):
                 try:
                     run = await run_review(ws.path, prompt, model=model, max_turns=max_turns,
-                                           timeout=timeout, base_options=base_options, on_step=on_step)
+                                           timeout=timeout, base_options=base_options, on_step=on_step,
+                                           accept_final=_is_review)
                 except asyncio.TimeoutError:
                     run = AgentRun(text="", is_error=True, error="timeout")
                 runs.append(run)
