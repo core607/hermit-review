@@ -129,6 +129,19 @@ class ResultTest(unittest.TestCase):
         self.assertIn("服务内部错误", failure_comment(KeyError("secret-path")))
         self.assertNotIn("secret-path", failure_comment(KeyError("secret-path")))
 
+    def test_failure_comment_detail_is_opt_in(self):
+        from hermit_review.pipeline import FAILURE_DETAIL_LIMIT, failure_comment
+        error = GitError("git fetch 失败：fatal: repository 'http://10.0.0.1/a.git/' not found @all ```")
+        body = failure_comment(error, detail=True)
+        self.assertIn("拉取代码失败", body)
+        self.assertIn("GitError: git fetch 失败", body)
+        self.assertIn("10.0.0.1/a.git", body)
+        self.assertNotIn("@all", body)
+        self.assertEqual(body.count("```"), 2)
+        self.assertNotIn("调试信息", failure_comment(error))
+        long = failure_comment(RuntimeError("x" * (FAILURE_DETAIL_LIMIT * 2)), detail=True)
+        self.assertLess(len(long), FAILURE_DETAIL_LIMIT + 200)
+
     def test_prompt_keeps_braces(self):
         prompt = build_prompt("+ x = {1: 2}")
         self.assertIn("+ x = {1: 2}", prompt)

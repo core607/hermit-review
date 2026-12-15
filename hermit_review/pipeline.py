@@ -14,7 +14,7 @@ from typing import Any, TYPE_CHECKING
 from .logs import current_context, new_review_id, review_context
 from .platforms.base import PullRequest
 from .prompt import DEFAULT_PROMPT, build_prompt
-from .result import Review, parse_review, render_markdown
+from .result import Review, parse_review, render_markdown, sanitize
 from .workspace import DEFAULT_PROTOCOLS, GitError, checkout
 
 if TYPE_CHECKING:
@@ -45,15 +45,30 @@ class ReviewIncomplete(RuntimeError):
         self.reason = reason
 
 
-def failure_comment(error: BaseException) -> str:
-    """评审失败时发到 PR 上的说明，不含具体报错。给 ReviewQueue 的 on_failure 用。"""
+FAILURE_DETAIL_LIMIT = 1000
+
+
+def failure_comment(error: BaseException, *, detail: bool = False) -> str:
+    """评审失败时发到 PR 上的说明，给 ReviewQueue 的 on_failure 用。
+
+    默认只说大类，不含具体报错。detail=True 时在后面附上报错原文（截断到
+    FAILURE_DETAIL_LIMIT 字），方便在测试环境排查；报错里可能有内部地址和路径，
+    生产环境不要打开。
+    """
     if isinstance(error, ReviewIncomplete):
         reason = describe_error(error.reason)
     elif isinstance(error, GitError):
         reason = "拉取代码失败"
     else:
         reason = "服务内部错误"
-    return f"AI 评审这次没有完成（{reason}）。推送新的提交会重新评审；一直失败的话请联系维护者。"
+    text = f"AI 评审这次没有完成（{reason}）。推送新的提交会重新评审；一直失败的话请联系维护者。"
+    if detail:
+        raw = f"{type(error).__name__}: {error}"
+        if len(raw) > FAILURE_DETAIL_LIMIT:
+            raw = raw[:FAILURE_DETAIL_LIMIT] + "…"
+        raw = sanitize(raw).replace("`", "'")
+        text += f"\n\n调试信息：\n\n```\n{raw}\n```"
+    return text
 
 
 def _is_review(text: str) -> bool:
