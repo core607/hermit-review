@@ -530,13 +530,17 @@ class WorkspaceTest(unittest.TestCase):
         origin = _authorized_origin("https://trusted.invalid/repo", "https", "test-token",
                                     "https://trusted.invalid")
         authenticated = _git_env("https", origin, "user", "test-token")
-        self.assertIn("http.https://trusted.invalid/.extraHeader", authenticated.values())
+        self.assertNotIn("test-token", authenticated["GIT_CONFIG_PARAMETERS"])  # 只有 base64 后的头
         def header_for(url):
             return subprocess.run(["git", "config", "--get-urlmatch", "http.extraHeader", url],
                                   env=authenticated, capture_output=True, text=True).stdout
         self.assertTrue(header_for("https://trusted.invalid/project").startswith("Authorization: Basic "))
         self.assertFalse(header_for("https://other.invalid/project"))
-        self.assertEqual(authenticated["GIT_CONFIG_VALUE_0"], "false")
+        def config(key):
+            return subprocess.run(["git", "config", "--get", key], env=authenticated,
+                                  capture_output=True, text=True).stdout.strip()
+        self.assertEqual(config("http.followRedirects"), "false")
+        self.assertEqual(config("credential.helper"), "")
         self.assertFalse(any("Authorization" in value for value in _git_env("").values()))
 
     def test_http_token_requires_explicit_http_origin(self):

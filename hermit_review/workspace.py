@@ -175,6 +175,11 @@ def _validate_url(url: str, allow_protocols: str) -> tuple[str, str | None]:
     return scheme, f"{scheme}://{host}"
 
 
+def _sq_quote(text: str) -> str:
+    # 和 git 自己的 sq_quote 一致：单引号包起来，' 和 ! 转义。
+    return "'" + text.replace("'", "'\\''").replace("!", "'\\!'") + "'"
+
+
 def _git_env(protocols: str, origin: str | None = None, username: str | None = None,
              token: str | None = None) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
@@ -182,11 +187,14 @@ def _git_env(protocols: str, origin: str | None = None, username: str | None = N
     if token and origin:
         basic = base64.b64encode(f"{username or 'oauth2'}:{token}".encode()).decode()
         settings[f"http.{origin}/.extraHeader"] = f"Authorization: Basic {basic}"
+    # 配置经 GIT_CONFIG_PARAMETERS 传，效果同 git -c，但令牌不会出现在进程参数里。
+    # 用 'key=value' 的老格式：GIT_CONFIG_COUNT 要 git 2.31+，这个老格式从 1.7 起都认，
+    # 新版 git 也继续兼容。键里的 origin 已是小写，老版本把整个键转小写也不影响匹配。
+    # GIT_CONFIG_GLOBAL 要 2.32+，更老的 git 仍会读 ~/.gitconfig，但上面这几项是命令行级，
+    # 优先级最高，不会被它覆盖。
     env.update(GIT_ALLOW_PROTOCOL=protocols, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1",
-               GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_COUNT=str(len(settings)))
-    for index, (key, value) in enumerate(settings.items()):
-        env[f"GIT_CONFIG_KEY_{index}"] = key
-        env[f"GIT_CONFIG_VALUE_{index}"] = value
+               GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CONFIG_PARAMETERS=" ".join(_sq_quote(f"{key}={value}") for key, value in settings.items()))
     return env
 
 

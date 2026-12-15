@@ -26,9 +26,9 @@ tests/test_basic.py       离线测试：python -m unittest discover -s tests
 
 ## 设计约束
 
-- 依赖只有 Python 标准库、git（>= 2.31）、codebuddy-agent-sdk；不依赖任何具体公司的代码，方便直接复制进别的项目。
+- 依赖只有 Python 标准库、git（>= 2.24，用到了 --end-of-options；Ubuntu 20.04 自带的 2.25 可用）、codebuddy-agent-sdk；不依赖任何具体公司的代码，方便直接复制进别的项目。
 - 模型只能用 Read、Grep、Glob，不放进 allowed_tools，每次调用都经过 can_use_tool 检查路径；Bash、Write、Edit 等全部禁用。PR 内容按不可信输入处理。
-- 令牌通过 GIT_CONFIG_* 环境变量注入 Authorization 头，不写进远程地址和 .git/config。
+- 令牌通过 GIT_CONFIG_PARAMETERS 环境变量（效果同 git -c）注入 Authorization 头，不写进远程地址和 .git/config。
 - 只允许 https/http/ssh 拉代码；分支名、提交号不能以 - 开头；仓库里的符号链接检出成普通文件，仓库里的 .codebuddy 目录直接删掉，只加载用户级配置。
 - CodeBuddy CLI 对工作目录里的读操作直接放行、不经过 can_use_tool，所以**跑服务的账号的用户级配置里不要加 trustedDirectories，也不要给 Read/Grep/Glob 加 allow 规则**，否则路径限制会失效。
 - 模型输出发成评论前会打断 @（防止 @ 到真人），超长截断。
