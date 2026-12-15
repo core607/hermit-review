@@ -18,6 +18,7 @@ from contextlib import contextmanager
 LOG_FORMAT = "%(asctime)s %(levelname)s [%(review)s] %(name)s: %(message)s"
 
 _current: contextvars.ContextVar[str] = contextvars.ContextVar("hermit_review_context", default="-")
+_review_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("hermit_review_id", default=None)
 
 
 def new_review_id() -> str:
@@ -28,6 +29,11 @@ def current_context() -> str:
     return _current.get()
 
 
+def current_review_id() -> str | None:
+    """当前 review_context 里的评审 ID（不带 PR 和提交）；不在评审里时为 None。"""
+    return _review_id.get()
+
+
 @contextmanager
 def review_context(review_id: str, pr_key: str = "", head_sha: str = ""):
     """在这个 with 里产生的日志（包括里面 create_task 出去的协程）都会带上评审 ID。"""
@@ -35,9 +41,11 @@ def review_context(review_id: str, pr_key: str = "", head_sha: str = ""):
     if pr_key:
         label += f" {pr_key}" + (f"@{head_sha[:12]}" if head_sha else "")
     token = _current.set(label)
+    id_token = _review_id.set(review_id)
     try:
         yield label
     finally:
+        _review_id.reset(id_token)
         _current.reset(token)
 
 

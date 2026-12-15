@@ -142,6 +142,22 @@ class ResultTest(unittest.TestCase):
         long = failure_comment(RuntimeError("x" * (FAILURE_DETAIL_LIMIT * 2)), detail=True)
         self.assertLess(len(long), FAILURE_DETAIL_LIMIT + 200)
 
+    def test_footer_on_review_and_failure(self):
+        from hermit_review.logs import review_context
+        from hermit_review.pipeline import failure_comment
+        body = render_markdown(Review("ok"), "abcdef1234567890", model="glm-4.6", duration_s=192.4,
+                               review_id="a1b2c3d4")
+        footer = body.rsplit("---", 1)[1]
+        for part in ("AI 生成，仅供参考", "abcdef123456", "glm-4.6", "3 分 12 秒", "a1b2c3d4"):
+            self.assertIn(part, footer)
+        long = render_markdown(Review("ok", [Finding("high", "a.py", 1, "t", "x" * (MAX_COMMENT_CHARS + 100))]),
+                               review_id="a1b2c3d4")
+        self.assertLessEqual(len(long), MAX_COMMENT_CHARS)
+        self.assertTrue(long.rstrip().endswith("`a1b2c3d4`"))
+        self.assertIn("`id-1`", failure_comment(RuntimeError(), review_id="id-1"))
+        with review_context("id-2", "o/r#1"):
+            self.assertIn("`id-2`", failure_comment(RuntimeError()))
+
     def test_prompt_keeps_braces(self):
         prompt = build_prompt("+ x = {1: 2}")
         self.assertIn("+ x = {1: 2}", prompt)

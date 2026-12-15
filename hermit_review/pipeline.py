@@ -11,10 +11,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
-from .logs import current_context, new_review_id, review_context
+from .logs import current_context, current_review_id, new_review_id, review_context
 from .platforms.base import PullRequest
 from .prompt import DEFAULT_PROMPT, build_prompt
-from .result import Review, parse_review, render_markdown, sanitize
+from .result import Review, parse_review, render_footer, render_markdown, sanitize
 from .workspace import DEFAULT_PROTOCOLS, GitError, checkout
 
 if TYPE_CHECKING:
@@ -48,12 +48,12 @@ class ReviewIncomplete(RuntimeError):
 FAILURE_DETAIL_LIMIT = 1000
 
 
-def failure_comment(error: BaseException, *, detail: bool = False) -> str:
+def failure_comment(error: BaseException, *, detail: bool = False, review_id: str | None = None) -> str:
     """评审失败时发到 PR 上的说明，给 ReviewQueue 的 on_failure 用。
 
     默认只说大类，不含具体报错。detail=True 时在后面附上报错原文（截断到
     FAILURE_DETAIL_LIMIT 字），方便在测试环境排查；报错里可能有内部地址和路径，
-    生产环境不要打开。
+    生产环境不要打开。review_id 会写进脚标，不传就用当前日志上下文里的。
     """
     if isinstance(error, ReviewIncomplete):
         reason = describe_error(error.reason)
@@ -67,8 +67,8 @@ def failure_comment(error: BaseException, *, detail: bool = False) -> str:
         if len(raw) > FAILURE_DETAIL_LIMIT:
             raw = raw[:FAILURE_DETAIL_LIMIT] + "…"
         raw = sanitize(raw).replace("`", "'")
-        text += f"\n\n调试信息：\n\n```\n{raw}\n```"
-    return text
+        text += f"\n\n调试信息：\n\n```\n{raw}\n```\n"
+    return text + render_footer(review_id=review_id or current_review_id(), disclaimer=False)
 
 
 def _is_review(text: str) -> bool:
@@ -173,14 +173,15 @@ async def review_pull_request(pr: PullRequest, *, git_username: str | None = Non
         finally:
             ws.cleanup()
 
+        duration = round(time.monotonic() - started, 2)
         if review is not None:
-            markdown = render_markdown(review, ws.head_sha, partial=ws.diff_truncated or ws.manifest_truncated)
+            markdown = render_markdown(review, ws.head_sha, partial=ws.diff_truncated or ws.manifest_truncated,
+                                       model=model, duration_s=duration, review_id=current_review_id())
             log.info("解析完成：%d 个问题（%s）", len(review.findings),
                      ", ".join(f"{f.severity}:{f.file}" for f in review.findings) or "无")
         else:
             log.warning("评审未完成：%s，共跑了 %d 次", error, len(runs))
             markdown = f"AI 评审未完成（{describe_error(error)}），无法给出结论。"
-        duration = round(time.monotonic() - started, 2)
         log.info("评审结束，总用时 %.1fs", duration)
         return ReviewOutcome(head_sha=ws.head_sha, review=review, markdown=markdown,
                              raw_text=runs[-1].text if runs else "",

@@ -76,11 +76,34 @@ def sanitize(text: str) -> str:
     return str(text).replace("@", "@" + _ZWSP)
 
 
-def finalize_comment(body: str) -> str:
-    if len(body) > MAX_COMMENT_CHARS:
+def finalize_comment(body: str, footer: str = "") -> str:
+    """截断到评论长度上限；footer 接在最后，截断时也保留。"""
+    limit = MAX_COMMENT_CHARS - len(footer)
+    if len(body) > limit:
         suffix = "\n\n（评论过长，已截断）\n"
-        body = body[: MAX_COMMENT_CHARS - len(suffix)].rstrip() + suffix
-    return body
+        body = body[: limit - len(suffix)].rstrip() + suffix
+    return body + footer
+
+
+def _format_duration(seconds: float) -> str:
+    seconds = round(seconds)
+    return f"{seconds // 60} 分 {seconds % 60} 秒" if seconds >= 60 else f"{seconds} 秒"
+
+
+def render_footer(*, head_sha: str | None = None, model: str | None = None,
+                  duration_s: float | None = None, review_id: str | None = None,
+                  disclaimer: bool = True) -> str:
+    """评论末尾的脚标：AI 生成提示，加上提交、模型、用时、评审 ID（日志里按 ID 能搜到这次评审）。"""
+    parts = ["AI 生成，仅供参考"] if disclaimer else []
+    if head_sha:
+        parts.append(f"提交 `{head_sha[:12]}`")
+    if model:
+        parts.append(f"模型 {sanitize(model).replace('`', '')}")
+    if duration_s is not None:
+        parts.append(f"用时 {_format_duration(duration_s)}")
+    if review_id:
+        parts.append(f"评审 ID `{review_id}`")
+    return "\n---\n\n" + " · ".join(parts) + "\n" if parts else ""
 
 
 def _optional_text(value: object) -> str:
@@ -112,16 +135,17 @@ def parse_review(text: str) -> Review:
     return Review(summary=_optional_text(data.get("summary")), findings=findings)
 
 
-def render_markdown(review: Review, head_sha: str | None = None, *, partial: bool = False) -> str:
+def render_markdown(review: Review, head_sha: str | None = None, *, partial: bool = False,
+                    model: str | None = None, duration_s: float | None = None,
+                    review_id: str | None = None) -> str:
+    footer = render_footer(head_sha=head_sha, model=model, duration_s=duration_s, review_id=review_id)
     lines = ["## AI 代码评审", ""]
-    if head_sha:
-        lines += [f"评审提交：`{head_sha[:12]}`", ""]
     if partial:
         lines += ["仅部分评审：补丁或变更清单超过上限，未覆盖全部改动。", ""]
     lines += [sanitize(review.summary) or "（没有总结）", ""]
     if not review.findings:
         lines.append("在已评审的改动中没有发现需要处理的问题。" if partial else "没有发现需要处理的问题。")
-        return finalize_comment("\n".join(lines) + "\n")
+        return finalize_comment("\n".join(lines) + "\n", footer)
     for i, f in enumerate(review.findings, 1):
         where = sanitize(f"{f.file}:{f.line}" if f.file and f.line else f.file).replace("`", "'")
         lines.append(f"### {i}. [{SEVERITY_LABEL[f.severity]}] {sanitize(f.title)}")
@@ -132,4 +156,4 @@ def render_markdown(review: Review, head_sha: str | None = None, *, partial: boo
         if f.suggestion:
             lines += ["", f"建议：{sanitize(f.suggestion)}"]
         lines.append("")
-    return finalize_comment("\n".join(lines).rstrip() + "\n")
+    return finalize_comment("\n".join(lines).rstrip() + "\n", footer)
