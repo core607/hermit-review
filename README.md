@@ -58,20 +58,35 @@ queue = ReviewQueue(handle, on_failure=on_failure)
 
 ## 进度评论
 
-评审要几分钟，PR 页面上看不出它在跑还是卡了。`ProgressComment` 开始时先发一条占位评论，评审中大约每分钟改写一次（第几轮、调用工具几次、读了几个文件、已用时），结束时把这条改成最终结果，PR 上始终只有一条评论：
+评审要几分钟，PR 页面上看不出它在跑还是卡了。`ProgressBoard` 在入队时就发一条占位评论，之后一直改写同一条：
+
+- 排队中：「前面还有 2 个 PR（1 个评审中，1 个等待中）」，前面每开始一个评审就更新一次。
+- 评审中：每分钟刷新「本次改了 12 个文件，已看 7 个 ▓▓▓▓▓▓░░░░」和「最近：看 `src/Order.java`（2 分钟前）」。最近一步很久没变，说明模型在长考或卡住了。
+- 结束：改成评审结果，下面附一行评审足迹（`footprint="details"` 时是可折叠的完整清单）；失败、取消也改成对应说明。
+- 同一个 PR 推了新提交，新评审接管这条评论，PR 上始终只有一条。
 
 ```python
-progress = ProgressComment(post, update)   # post(body) -> 评论 id；update(评论 id, body)
-await progress.start()
+board = ProgressBoard(post, update, queue=queue)   # post(job, body) -> 评论 id；update(job, 评论 id, body)
+
+if queue.submit(job):                 # webhook 里
+    await board.enqueued(job)
+
+progress = board.begin(job)           # handler 里
 try:
     outcome = await review_pull_request(pr, ..., on_step=progress.on_step)
-except Exception as exc:
-    await progress.finish(failure_comment(exc))
+    if outcome.review is None:
+        raise ReviewIncomplete(outcome.error)
+except asyncio.CancelledError:
+    await progress.cancelled()
     raise
-await progress.finish(outcome.markdown)
+except Exception as exc:
+    await progress.finish(failure_comment(exc), footprint=False)
+    raise
+else:
+    await progress.finish(outcome.markdown)
 ```
 
-平台不支持改评论时，`update` 直接抛异常就行：结束时会退回发一条新评论。改写进度失败只记日志，不影响评审。
+改评论失败只记日志，不影响评审；结束时改不了就退回发一条新评论，结果不丢。占位发出、改成结果都会记 INFO 日志，不用盯着页面也能知道它的状态。
 
 ## 日志
 

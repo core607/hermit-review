@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import tempfile
 import time
@@ -13,6 +14,7 @@ from typing import Any, TYPE_CHECKING
 
 from .logs import current_context, current_review_id, new_review_id, review_context
 from .platforms.base import PullRequest
+from .progress import changed_paths
 from .prompt import DEFAULT_PROMPT, build_prompt
 from .result import Review, parse_review, render_footer, render_markdown, sanitize
 from .workspace import DEFAULT_PROTOCOLS, GitError, checkout
@@ -127,6 +129,15 @@ async def review_pull_request(pr: PullRequest, *, git_username: str | None = Non
                             allow_protocols=allow_protocols, trusted_git_origin=trusted_git_origin,
                             source_repo_url=pr.source_repo_url, source_ref=pr.source_ref,
                             git_timeout=git_timeout)
+        if on_step is not None:
+            # 告诉进度展示：工作区在哪、改了哪些文件（用来算「已看几个」）
+            try:
+                callback = on_step({"kind": "workspace", "turn": 0, "t": round(time.monotonic() - started, 2),
+                                    "root": str(ws.path), "files": changed_paths(ws.changed_files)})
+                if inspect.isawaitable(callback):
+                    await callback
+            except Exception:
+                log.exception("on_step 回调出错")
         runs: list[AgentRun] = []
         review: Review | None = None
         error: str | None = "no_result"

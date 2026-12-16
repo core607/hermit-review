@@ -151,51 +151,98 @@ class ResultTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_review(f"{draft}\n</think>\n没有结论")
 
-    def test_progress_comment(self):
+    def test_progress_board(self):
         from datetime import datetime
-        from hermit_review.progress import ProgressComment
+        from hermit_review.progress import ProgressBoard, changed_paths
 
-        async def scenario(post_id="c1", fail_final_update=False):
+        self.assertEqual(changed_paths("M\ta.py\nD\tgone.py\nR100\told.py\tnew.py\n"), ["a.py", "new.py"])
+
+        class FakeQueue:
+            def __init__(self):
+                self.positions = {}
+
+            def position(self, review_id):
+                return self.positions.get(review_id)
+
+        def make_board(post_id="c1", fail_final=False):
             calls = []
-            clock = [0.0]
 
-            async def post(body):
-                calls.append(("post", body))
+            async def post(job, body):
+                calls.append(("post", job.review_id, body))
                 return post_id
 
-            async def update(comment_id, body):
-                if fail_final_update and body == "结果":
+            async def update(job, comment_id, body):
+                if fail_final and body.startswith("结果"):
                     raise RuntimeError("boom")
                 calls.append(("update", comment_id, body))
 
-            progress = ProgressComment(post, update, interval=60, clock=lambda: clock[0],
-                                       now=lambda tz: datetime(2026, 12, 16, 14, 5, tzinfo=tz))
-            await progress.start()
-            progress.on_step({"kind": "tool_call", "turn": 1, "tool": "Read",
-                              "input": {"file_path": "/w/hermit-diff-x.patch"}})
-            clock[0] = 30
+            queue = FakeQueue()
+            board = ProgressBoard(post, update, queue=queue, interval=0.02,
+                                  now=lambda tz: datetime(2026, 12, 16, 14, 5, tzinfo=tz))
+            return board, queue, calls
+
+        async def normal():
+            board, queue, calls = make_board()
+            a, b = Job("p#1", "a" * 40, None), Job("p#2", "b" * 40, None)
+            await board.enqueued(a)
+            queue.positions[b.review_id] = (1, 1)
+            await board.enqueued(b)
+            progress = board.begin(a)
+            progress.on_step({"kind": "workspace", "root": "/w", "files": ["a.py", "b.py"]})
+            progress.on_step({"kind": "tool_call", "turn": 1, "tool": "Read", "input": {"file_path": "/w/hermit-diff-1.patch"}})
             progress.on_step({"kind": "tool_call", "turn": 2, "tool": "Read", "input": {"file_path": "/w/a.py"}})
-            await asyncio.sleep(0)
-            clock[0] = 61
-            progress.on_step({"kind": "tool_call", "turn": 3, "tool": "Grep", "input": {"pattern": "x"}})
-            progress.on_step({"kind": "text", "turn": 3})  # 上一次还没落地，不重复发
-            await progress.finish("结果")
+            progress.on_step({"kind": "tool_call", "turn": 3, "tool": "Grep", "input": {"pattern": "calc"}})
+            await asyncio.sleep(0.05)
+            await progress.finish("结果正文")
             return calls
 
-        calls = asyncio.run(scenario())
-        self.assertEqual([c[0] for c in calls], ["post", "update", "update"])
-        self.assertIn("正在拉取代码", calls[0][1])
-        self.assertIn("开始于 14:05", calls[0][1])
-        self.assertIn("第 3 轮 · 调用工具 3 次 · 读了 1 个文件", calls[1][2])
-        self.assertIn("1 分 1 秒", calls[1][2])
-        self.assertEqual(calls[2], ("update", "c1", "结果"))
+        calls = asyncio.run(normal())
+        self.assertIn("马上开始", calls[0][2])
+        self.assertIn("前面还有 2 个 PR（1 个评审中，1 个等待中）", calls[1][2])
+        bodies = [c[2] for c in calls if c[0] == "update"]
+        self.assertTrue(any("本次改了 2 个文件，已看 1 个" in body and "最近：搜索「calc」" in body for body in bodies))
+        self.assertTrue(bodies[-1].startswith("结果正文"))
+        self.assertIn("评审足迹：读了 1 个文件、搜索 1 次", bodies[-1])
+        self.assertNotIn("hermit-diff", "".join(bodies))
 
-        calls = asyncio.run(scenario(post_id=None))
+        async def takeover():
+            board, _, calls = make_board()
+            old, new = Job("p#1", "a" * 40, None), Job("p#1", "b" * 40, None)
+            await board.enqueued(old)
+            progress = board.begin(old)
+            await asyncio.sleep(0.01)
+            await board.enqueued(new)       # 新提交接管同一条评论
+            await progress.cancelled()      # 旧评审被取消，不写「已取消」
+            await board.begin(new).finish("结果新")
+            return calls
+
+        calls = asyncio.run(takeover())
+        self.assertEqual([c[0] for c in calls].count("post"), 1)
+        self.assertFalse(any("已取消" in c[-1] for c in calls))
+        self.assertTrue(calls[-1][2].startswith("结果新"))
+
+        async def fallback(**kwargs):
+            board, _, calls = make_board(**kwargs)
+            job = Job("p#1", "a" * 40, None)
+            await board.enqueued(job)
+            await board.begin(job).finish("结果", footprint=False)
+            return calls
+
+        calls = asyncio.run(fallback(post_id=None))
         self.assertEqual([c[0] for c in calls], ["post", "post"])
-        self.assertEqual(calls[1], ("post", "结果"))
+        self.assertEqual(calls[-1][2], "结果")
+        calls = asyncio.run(fallback(fail_final=True))
+        self.assertEqual(calls[-1][:3:2], ("post", "结果"))
 
-        calls = asyncio.run(scenario(fail_final_update=True))
-        self.assertEqual(calls[-1], ("post", "结果"))
+    def test_queue_position(self):
+        async def scenario():
+            queue = ReviewQueue(AsyncMock())
+            a, b = Job("p#1", "a" * 40, None), Job("p#2", "b" * 40, None)
+            queue.submit(a)
+            queue.submit(b)
+            return queue.position(a.review_id), queue.position(b.review_id), queue.position("nope")
+
+        self.assertEqual(asyncio.run(scenario()), ((0, 0), (0, 1), None))
 
     def test_footer_on_review_and_failure(self):
         from hermit_review.logs import review_context
