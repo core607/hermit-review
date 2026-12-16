@@ -27,10 +27,10 @@ stages:
         repository: <照抄原来的镜像仓库地址>
         username: <照抄原来的写法>
         password: <照抄原来的写法>
-        tag: local-${GITEE_PIPELINE_BUILD_NUMBER}   # 用 local- 前缀，和正式镜像分开
+        tag: ${GITEE_BRANCH}-${GITEE_COMMIT}   # 带分支名，和正式镜像分开；私有化版本不一定有 GITEE_PIPELINE_BUILD_NUMBER
         dockerfile: ./Dockerfile
         context: ''
-        isCache: true
+        # 别开 isCache：开了会改用 buildx 容器构建，实测连不上公司 pip 源，还会对 Harbor 发缓存请求报 400
       # ↑↑↑ 占位结束 ↑↑↑
   - name: stage-test
     displayName: 测试
