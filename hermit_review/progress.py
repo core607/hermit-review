@@ -55,12 +55,13 @@ STOPPED_TEXT = "评审服务重启，这次评审中断了。推送新的提交�
 
 # 我们自己写进工作区给模型读的文件，不算「看代码」
 _OWN_FILES = {
-    "hermit-diff-": (":page_facing_up: 我先看看补丁，摸清改动范围", "补丁"),
-    "hermit-files-": (":file_folder: 我先看看这次改了哪些文件", "变更清单"),
-    "hermit-pr-": (":memo: 我先看看 PR 的标题和描述", "PR 标题和描述"),
+    "hermit-diff-": (":page_facing_up: AI 正在看补丁，摸清改动范围", "补丁"),
+    "hermit-files-": (":file_folder: AI 正在看这次改了哪些文件", "变更清单"),
+    "hermit-pr-": (":memo: AI 正在看 PR 的标题和描述", "PR 标题和描述"),
 }
 HISTORY_ITEMS = 10   # 进行中折叠显示最近几步
 IDLE_SECONDS = 90    # 这么久没有新动作，就显示「在想」
+IDLE_LINE = ":hourglass_flowing_sand: AI 正在整理思路，把读到的代码串起来"
 _TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec)/|(Tests?|_test|\.test|\.spec)\.[^/]+$")
 _DOC_PATH = re.compile(r"\.(md|rst|adoc|txt)$|(^|/)(docs?|notes)/", re.IGNORECASE)
 
@@ -79,6 +80,8 @@ def _ago(seconds: float) -> str:
 
 NARRATION_LIMIT = 40
 BAR_CELLS = 10
+# 进度条用表情圆点拼：等宽字符太小，表情图标在 Gitee / GitHub 上都有一个字那么大，还带颜色
+BAR_DONE, BAR_TODO = ":large_blue_circle:", ":white_circle:"
 # 进度条只是个「它在往前走」的直观提示，不是精确进度：拉代码 1 格，读补丁 2 格，
 # 之后按时间慢慢逼近 9 格（大约 EASE_SECONDS 走完三分之二），永远不会提前满格。
 EASE_SECONDS = 180
@@ -198,7 +201,7 @@ class ProgressComment:
         self._attempt = 1
         self._phase = "checkout"  # checkout → patch → explore
         self._explore_at = self._started
-        self._line = ":inbox_tray: 我在拉代码"     # 最上面那句：模板填空，模型按格式说了话就用它的
+        self._line = ":inbox_tray: AI 正在拉取代码"  # 「AI 正在…」那句：模板填空，模型按格式说了话就用它的
         self._line_at = self._started
         self._said_turn = -1
         self._turn_reads: list[str] = []  # 当前这一轮读的文件，用来说「同时看 N 个」
@@ -235,13 +238,13 @@ class ProgressComment:
             files = list(step.get("files") or [])
             self._changed, self._changed_count = set(files), len(files)
             self._phase = "patch"
-            self._say(":page_facing_up: 我先看看补丁，摸清改动范围")
+            self._say(":page_facing_up: AI 正在看补丁，摸清改动范围")
             return
         turn = step.get("turn", 0)
         if turn < self._turn:  # 换了一次尝试，轮数从头算
             self._attempt += 1
             self._said_turn = -1
-            self._say(":repeat: 第一次没跑顺，我重新来一遍")
+            self._say(":repeat: AI 第一次没跑顺，正在重来一遍")
         self._turn = turn
         if kind == "tool_call":
             self._on_tool(step.get("tool"), step.get("input") or {}, turn)
@@ -272,7 +275,7 @@ class ProgressComment:
             if len(self._turn_reads) > 1:
                 names = "、".join(self._file(r, short=True) for r in self._turn_reads[:2])
                 more = " 等" if len(self._turn_reads) > 2 else ""
-                self._say(f":eyes: 我在同时看 {len(self._turn_reads)} 个文件：{names}{more}", turn)
+                self._say(f":eyes: AI 正在同时看 {len(self._turn_reads)} 个文件：{names}{more}", turn)
             else:
                 self._say(self._read_line(rel), turn)
         elif tool in ("Grep", "Glob"):
@@ -281,22 +284,22 @@ class ProgressComment:
             self._searches.append((tool, pattern))
             self._log(f"{tool} `{pattern}`")
             if tool == "Grep":
-                self._say(f":mag: 我在全仓库搜 `{pattern}` 的用法", turn)
+                self._say(f":mag: AI 正在全仓库搜 `{pattern}` 的用法", turn)
             else:
-                self._say(f":file_folder: 我在找文件 `{pattern}`", turn)
+                self._say(f":file_folder: AI 正在找文件 `{pattern}`", turn)
         elif tool:
             self._log(str(tool))
-            self._say(f":wrench: 我在用 {tool}", turn)
+            self._say(f":wrench: AI 正在用 {tool}", turn)
 
     def _read_line(self, rel: str) -> str:
         name = self._file(rel, short=True)
         if _TEST_PATH.search(rel):
-            return f":microscope: 我在看测试 {name}"
+            return f":microscope: AI 正在看测试 {name}"
         if _DOC_PATH.search(rel):
-            return f":books: 我在看文档 {name}"
+            return f":books: AI 正在看文档 {name}"
         if rel in self._changed:
-            return f":eyes: 我在看改动的文件 {name}"
-        return f":link: 我在看相关代码 {name}"
+            return f":eyes: AI 正在看改动的文件 {name}"
+        return f":link: AI 正在看相关代码 {name}"
 
     def _file(self, rel: str, limit: int = 60, *, short: bool = False) -> str:
         """文件名；平台给了链接规则就做成链接，指向这次评审的提交。short 只显示文件名。"""
@@ -320,7 +323,7 @@ class ProgressComment:
             elapsed = self._board.clock() - self._explore_at
             fraction = 0.25 + 0.65 * (1 - math.exp(-elapsed / EASE_SECONDS))
         filled = min(BAR_CELLS - 1, round(BAR_CELLS * fraction))
-        return "▓" * filled + "░" * (BAR_CELLS - filled)
+        return BAR_DONE * filled + BAR_TODO * (BAR_CELLS - filled)
 
     def render(self) -> str:
         board = self._board
@@ -330,14 +333,15 @@ class ProgressComment:
             head += f" · 第 {self._attempt} 次尝试"
         line = self._line
         if self._phase != "checkout" and now - self._line_at > IDLE_SECONDS:
-            line = ":hourglass_flowing_sand: 我在想想这些改动会影响到哪里"
-        lines = [head, f"`{self.progress_bar()}`", line]
+            line = IDLE_LINE
+        # 顺序：状态和用时 → 进度条 → AI 此刻在做什么（引用块，一眼看出是 AI 的动作）→ 数字 → 时间
+        lines = [head, self.progress_bar(), f"> {line}"]
         if self._phase != "checkout":
             # 不做「已看 x/总数」：模型多半通过补丁看改动，不会逐个打开变更文件，比例会一直很低
             did = "、".join(part for part in (f"读了 {len(self._reads)} 个文件" if self._reads else "",
                                               f"搜索 {len(self._searches)} 次" if self._searches else "") if part)
-            lines.append(f"本次改了 {self._changed_count} 个文件" + (f"，已{did}" if did else ""))
-        lines.append(f"开始于 {self._started_at}，最后更新 {board.wall()}，每分钟刷新")
+            lines.append(f"本次改了 {self._changed_count} 个文件" + (f"，AI 已{did}" if did else ""))
+        lines.append(f"{self._started_at} 开始 · {board.wall()} 更新 · 每分钟刷新")
         body = "\n\n".join(lines) + "\n"
         if self._history:
             items = [f"- {label} · {_ago(now - at)}" for at, label in reversed(self._history)]

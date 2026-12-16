@@ -209,7 +209,7 @@ class ResultTest(unittest.TestCase):
         self.assertIn("马上开始", calls[0][2])
         self.assertIn("前面还有 2 个 PR（1 个评审中，1 个等待中）", calls[1][2])
         bodies = [c[2] for c in calls if c[0] == "update"]
-        self.assertTrue(any("本次改了 2 个文件，已读了 1 个文件、搜索 1 次" in body and ":mag: 我在全仓库搜 `calc` 的用法" in body and "- Grep `calc` · 刚刚" in body for body in bodies))
+        self.assertTrue(any("本次改了 2 个文件，AI 已读了 1 个文件、搜索 1 次" in body and "> :mag: AI 正在全仓库搜 `calc` 的用法" in body and ":large_blue_circle:" in body and "- Grep `calc` · 刚刚" in body for body in bodies))
         self.assertTrue(bodies[-1].startswith("结果正文"))
         self.assertNotIn("北京时间", "".join(bodies))
         self.assertFalse(any(ord(ch) > 0xFFFF for body in bodies for ch in body))  # 不发 4 字节字符
