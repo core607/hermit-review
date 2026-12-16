@@ -55,9 +55,9 @@ STOPPED_TEXT = "评审服务重启，这次评审中断了。推送新的提交�
 
 # 我们自己写进工作区给模型读的文件，不算「看代码」
 _OWN_FILES = {
-    "hermit-diff-": ("📄 我先看看补丁，摸清改动范围", "补丁"),
-    "hermit-files-": ("🗂️ 我先看看这次改了哪些文件", "变更清单"),
-    "hermit-pr-": ("📝 我先看看 PR 的标题和描述", "PR 标题和描述"),
+    "hermit-diff-": (":page_facing_up: 我先看看补丁，摸清改动范围", "补丁"),
+    "hermit-files-": (":card_index_dividers: 我先看看这次改了哪些文件", "变更清单"),
+    "hermit-pr-": (":memo: 我先看看 PR 的标题和描述", "PR 标题和描述"),
 }
 HISTORY_ITEMS = 10   # 进行中折叠显示最近几步
 IDLE_SECONDS = 90    # 这么久没有新动作，就显示「在想」
@@ -134,6 +134,12 @@ def changed_paths(manifest: str) -> list[str]:
     return paths
 
 
+def plain_bmp(text: str) -> str:
+    """去掉 4 字节字符（emoji 等）。有的私有化平台用 MySQL utf8（不是 utf8mb4），存不下它们：
+    接口照样返回成功，评论却存坏了、页面上看不到。模板里的表情用 :eyes: 这种短代码，平台会渲染成图标。"""
+    return "".join(ch for ch in text if ord(ch) <= 0xFFFF)
+
+
 class _Slot:
     """一次评审在 PR 上的那条评论。写入串行；结束后 closed，之后的写入直接丢弃。"""
 
@@ -148,6 +154,7 @@ class _Slot:
         async with self.lock:  # 串行写，旧进度不会晚到、盖掉新内容
             if self.closed or (when is not None and not when()):
                 return False
+            body = plain_bmp(body)
             if self.comment_id is None:
                 self.comment_id = await self.post(body)
                 if self.comment_id is None:
@@ -179,7 +186,7 @@ class ProgressComment:
         self._attempt = 1
         self._phase = "checkout"  # checkout → patch → explore
         self._explore_at = self._started
-        self._line = "📥 我在拉代码"     # 最上面那句：模板填空，模型按格式说了话就用它的
+        self._line = ":inbox_tray: 我在拉代码"     # 最上面那句：模板填空，模型按格式说了话就用它的
         self._line_at = self._started
         self._said_turn = -1
         self._turn_reads: list[str] = []  # 当前这一轮读的文件，用来说「同时看 N 个」
@@ -216,13 +223,13 @@ class ProgressComment:
             files = list(step.get("files") or [])
             self._changed, self._changed_count = set(files), len(files)
             self._phase = "patch"
-            self._say("📄 我先看看补丁，摸清改动范围")
+            self._say(":page_facing_up: 我先看看补丁，摸清改动范围")
             return
         turn = step.get("turn", 0)
         if turn < self._turn:  # 换了一次尝试，轮数从头算
             self._attempt += 1
             self._said_turn = -1
-            self._say("🔁 第一次没跑顺，我重新来一遍")
+            self._say(":repeat: 第一次没跑顺，我重新来一遍")
         self._turn = turn
         if kind == "tool_call":
             self._on_tool(step.get("tool"), step.get("input") or {}, turn)
@@ -253,7 +260,7 @@ class ProgressComment:
             if len(self._turn_reads) > 1:
                 names = "、".join(self._file(r, short=True) for r in self._turn_reads[:2])
                 more = " 等" if len(self._turn_reads) > 2 else ""
-                self._say(f"👀 我在同时看 {len(self._turn_reads)} 个文件：{names}{more}", turn)
+                self._say(f":eyes: 我在同时看 {len(self._turn_reads)} 个文件：{names}{more}", turn)
             else:
                 self._say(self._read_line(rel), turn)
         elif tool in ("Grep", "Glob"):
@@ -262,22 +269,22 @@ class ProgressComment:
             self._searches.append((tool, pattern))
             self._log(f"{tool} `{pattern}`")
             if tool == "Grep":
-                self._say(f"🔍 我在全仓库搜 `{pattern}` 的用法", turn)
+                self._say(f":mag: 我在全仓库搜 `{pattern}` 的用法", turn)
             else:
-                self._say(f"🗂️ 我在找文件 `{pattern}`", turn)
+                self._say(f":card_index_dividers: 我在找文件 `{pattern}`", turn)
         elif tool:
             self._log(str(tool))
-            self._say(f"🛠️ 我在用 {tool}", turn)
+            self._say(f":hammer_and_wrench: 我在用 {tool}", turn)
 
     def _read_line(self, rel: str) -> str:
         name = self._file(rel, short=True)
         if _TEST_PATH.search(rel):
-            return f"🧪 我在看测试 {name}"
+            return f":test_tube: 我在看测试 {name}"
         if _DOC_PATH.search(rel):
-            return f"📚 我在看文档 {name}"
+            return f":books: 我在看文档 {name}"
         if rel in self._changed:
-            return f"👀 我在看改动的文件 {name}"
-        return f"🔗 我在看相关代码 {name}"
+            return f":eyes: 我在看改动的文件 {name}"
+        return f":link: 我在看相关代码 {name}"
 
     def _file(self, rel: str, limit: int = 60, *, short: bool = False) -> str:
         """文件名；平台给了链接规则就做成链接，指向这次评审的提交。short 只显示文件名。"""
@@ -311,7 +318,7 @@ class ProgressComment:
             head += f" · 第 {self._attempt} 次尝试"
         line = self._line
         if self._phase != "checkout" and now - self._line_at > IDLE_SECONDS:
-            line = "🤔 我在想想这些改动会影响到哪里"
+            line = ":thinking: 我在想想这些改动会影响到哪里"
         lines = [head, f"`{self.progress_bar()}`", line]
         if self._phase != "checkout":
             # 不做「已看 x/总数」：模型多半通过补丁看改动，不会逐个打开变更文件，比例会一直很低
@@ -430,6 +437,7 @@ class ProgressBoard:
             if slot.closed and slot.comment_id is not None:
                 return  # 已经结束过了
             slot.closed = True
+            body = plain_bmp(body)
             if slot.comment_id is not None:
                 try:
                     await slot.update(slot.comment_id, body)
