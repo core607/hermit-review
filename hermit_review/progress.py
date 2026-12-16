@@ -316,7 +316,7 @@ class ProgressComment:
 
     def progress_bar(self) -> str:
         if self._phase == "checkout":
-            fraction = 0.05
+            fraction = 0.1  # 一开始就亮一格，看得出已经动起来了
         elif self._phase == "patch":
             fraction = 0.15
         else:
@@ -330,6 +330,22 @@ class ProgressComment:
             return f"![{text}]({url})"  # 图加载不出来时显示字符版
         return text
 
+    def checklist(self) -> str:
+        """步骤清单：做完的打勾，正在做的加粗。「给出结论」做完时这条评论就换成正式结果了，所以不会打勾。"""
+        # 不做「已看 x/总数」：模型多半通过补丁看改动，不会逐个打开变更文件，比例会一直很低
+        did = "，".join(part for part in (f"已读 {len(self._reads)} 个文件" if self._reads else "",
+                                          f"搜索 {len(self._searches)} 次" if self._searches else "") if part)
+        steps = [("拉取代码", ""),
+                 ("阅读补丁和 PR 描述", f"本次改了 {self._changed_count} 个文件" if self._phase != "checkout" else ""),
+                 ("查看相关代码", did),
+                 ("给出结论", "")]
+        current = {"checkout": 0, "patch": 1, "explore": 2}[self._phase]
+        items = []
+        for index, (name, note) in enumerate(steps):
+            label = f"**{name}**" if index == current else name
+            items.append(f"- [{'x' if index < current else ' '}] {label}" + (f" · {note}" if note else ""))
+        return "\n".join(items)
+
     def render(self) -> str:
         board = self._board
         now = board.clock()
@@ -339,13 +355,11 @@ class ProgressComment:
         line = self._line
         if self._phase != "checkout" and now - self._line_at > IDLE_SECONDS:
             line = IDLE_LINE
-        # 顺序：状态和用时 → 进度条 → AI 此刻在做什么（引用块，一眼看出是 AI 的动作）→ 数字 → 时间
-        lines = [head, self.progress_bar(), f"> {line}"]
-        if self._phase != "checkout":
-            # 不做「已看 x/总数」：模型多半通过补丁看改动，不会逐个打开变更文件，比例会一直很低
-            did = "、".join(part for part in (f"读了 {len(self._reads)} 个文件" if self._reads else "",
-                                              f"搜索 {len(self._searches)} 次" if self._searches else "") if part)
-            lines.append(f"本次改了 {self._changed_count} 个文件" + (f"，AI 已{did}" if did else ""))
+        # 顺序：状态和用时 → 步骤清单 → 进度条 → AI 此刻在做什么（引用块，一眼看出是 AI 的动作）→ 时间
+        bar = self.progress_bar()
+        if not self._board.bar_image:
+            bar = "### " + bar  # 字符条放大成标题字号，显示器上才看得清
+        lines = [head, self.checklist(), bar, f"> {line}"]
         lines.append(f"{self._started_at} 开始 · {board.wall()} 更新 · 每分钟刷新")
         body = "\n\n".join(lines) + "\n"
         if self._history:
