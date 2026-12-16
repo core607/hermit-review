@@ -46,4 +46,4 @@ stages:
           - git --version
           - python3 -m pip install -r requirements.txt
           - python3 -m pip install pytest pytest-asyncio
-          - python3 -m pytest -q
+          - python3 -m pytest -v          # -v 逐条列出每个测试和结果
