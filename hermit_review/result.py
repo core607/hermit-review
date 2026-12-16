@@ -111,7 +111,8 @@ def render_footer(*, head_sha: str | None = None, model: str | None = None,
         parts.append(f"用时 {_format_duration(duration_s)}")
     if review_id:
         parts.append(f"评审 ID `{review_id}`")
-    return "\n---\n\n" + " · ".join(parts) + "\n" if parts else ""
+    # 前面空一行：紧跟在文字下面的 --- 会被 Markdown 当成标题下划线，把上一行变成大标题
+    return "\n\n---\n\n" + " · ".join(parts) + "\n" if parts else ""
 
 
 def _optional_text(value: object) -> str:

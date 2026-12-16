@@ -27,12 +27,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import re
 import time
+import unicodedata
+from urllib.parse import quote
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
 
-from .result import _format_duration
+from .result import _format_duration, sanitize
 
 if TYPE_CHECKING:
     from .review_queue import Job, ReviewQueue
@@ -44,13 +48,21 @@ UpdateComment = Callable[["Job", Any, str], Awaitable[None]]
 Footprint = Literal["details", "line", "none"]
 
 # 容器里常常没有 tzdata，也常常是 UTC，所以用固定的东八区，不依赖系统时区。
+# 评论里不再写「北京时间」，默认按东八区显示；要换时区就传 tz。
 BEIJING = timezone(timedelta(hours=8))
-BAR_CELLS = 10
 SUPERSEDED_TEXT = "PR 有了新的提交，这次评审已取消，会按最新的提交重新评审。"
 STOPPED_TEXT = "评审服务重启，这次评审中断了。推送新的提交会重新评审。"
 
 # 我们自己写进工作区给模型读的文件，不算「看代码」
-_OWN_FILES = {"hermit-diff-": "读 PR 的补丁", "hermit-files-": "读变更文件清单", "hermit-pr-": "读 PR 标题和描述"}
+_OWN_FILES = {
+    "hermit-diff-": ("📄 我先看看补丁，摸清改动范围", "补丁"),
+    "hermit-files-": ("🗂️ 我先看看这次改了哪些文件", "变更清单"),
+    "hermit-pr-": ("📝 我先看看 PR 的标题和描述", "PR 标题和描述"),
+}
+HISTORY_ITEMS = 10   # 进行中折叠显示最近几步
+IDLE_SECONDS = 90    # 这么久没有新动作，就显示「在想」
+_TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec)/|(Tests?|_test|\.test|\.spec)\.[^/]+$")
+_DOC_PATH = re.compile(r"\.(md|rst|adoc|txt)$|(^|/)(docs?|notes)/", re.IGNORECASE)
 
 
 def _clip(text: str, limit: int = 40) -> str:
@@ -63,6 +75,53 @@ def _ago(seconds: float) -> str:
     if seconds < 60:
         return "刚刚"
     return f"{seconds // 60} 分钟前"
+
+
+NARRATION_LIMIT = 40
+BAR_CELLS = 10
+# 进度条只是个「它在往前走」的直观提示，不是精确进度：拉代码 1 格，读补丁 2 格，
+# 之后按时间慢慢逼近 9 格（大约 EASE_SECONDS 走完三分之二），永远不会提前满格。
+EASE_SECONDS = 180
+FOOTPRINT_ITEMS = 60  # 足迹清单最多列这么多条，免得评论太长
+_VERDICT = re.compile(r"问题|可疑|疑点|bug|错误|漏洞|缺陷|风险|写反|有误|不对", re.IGNORECASE)
+_MARKUP = re.compile(r"[`*_#>\[\]<]|https?://\S+")
+
+
+def narration(text: str) -> str:
+    """模型调工具前说的那句话 → 能贴到 PR 上的一行。剥掉思考、链接和 Markdown，只留一行，截短。
+
+    这句话来自读了别人代码的模型，可能被代码里的文字诱导，所以只当一行纯文本展示。
+    """
+    if "</think>" in text:
+        text = text.rsplit("</think>", 1)[1]
+    elif "<think>" in text:
+        return ""  # 思考没写完，不展示
+    # 回复里可能先写了一段分析（提示词要求的），话术是其中 emoji 开头的那一行，取最后一个
+    line = next((part.strip() for part in reversed(text.splitlines()) if _starts_with_emoji(part.strip())), "")
+    if not line:
+        return ""  # 没按格式说话术（多半只有分析过程或 JSON 结论），不展示
+    if _VERDICT.search(line):
+        return ""  # 提前透露了判断（「这里有问题」），不展示，继续显示上一句
+    line = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", line)  # Markdown 链接只留文字
+    line = sanitize(_MARKUP.sub("", line)).strip()
+    return line if len(line) <= NARRATION_LIMIT else line[:NARRATION_LIMIT] + "…"
+
+
+def _starts_with_emoji(text: str) -> bool:
+    return bool(text) and unicodedata.category(text[0]) == "So"  # emoji 都属于「其他符号」
+
+
+def blob_url(job: Job, path: str) -> str | None:
+    """按 clone 地址推出文件网页地址：<仓库网页>/blob/<提交>/<路径>，Gitee 和 GitHub 都是这个格式。
+    job.payload 要是 PullRequest；地址不是 http(s) 或没有提交号时返回 None（不加链接）。"""
+    pr = job.payload
+    repo = getattr(pr, "repo_url", "") or ""
+    if not job.head_sha or not repo.startswith(("http://", "https://")):
+        return None
+    scheme, _, rest = repo.partition("://")
+    host_path = rest.rsplit("@", 1)[-1] if "@" in rest.split("/", 1)[0] else rest  # 去掉地址里的账号
+    base = f"{scheme}://{host_path}".rstrip("/").removesuffix(".git")
+    return f"{base}/blob/{job.head_sha}/{quote(path)}"
 
 
 def changed_paths(manifest: str) -> list[str]:
@@ -110,16 +169,22 @@ class ProgressComment:
         self._board = board
         self._started = board.clock()
         self._started_at = board.wall()
-        self._stage = "正在拉取代码"
         self._root = ""
-        self._changed: list[str] = []
+        self._changed: set[str] = set()
+        self._changed_count = 0
         self._seen: set[str] = set()
         self._reads: list[str] = []
-        self._searches: list[str] = []
+        self._searches: list[tuple[str, str]] = []
         self._turn = 0
         self._attempt = 1
-        self._activity = ""
-        self._activity_at = self._started
+        self._phase = "checkout"  # checkout → patch → explore
+        self._explore_at = self._started
+        self._line = "📥 我在拉代码"     # 最上面那句：模板填空，模型按格式说了话就用它的
+        self._line_at = self._started
+        self._said_turn = -1
+        self._turn_reads: list[str] = []  # 当前这一轮读的文件，用来说「同时看 N 个」
+        self._turn_reads_turn = -1
+        self._history: list[tuple[float, str]] = []  # (时间, 「Read xxx」)，折叠显示最近几步
         self._heartbeat: asyncio.Task | None = None
         self._done = False
 
@@ -130,9 +195,16 @@ class ProgressComment:
         root = self._root.rstrip("/") + "/"
         return path[len(root):] if self._root and path.startswith(root) else path
 
-    def _set_activity(self, text: str) -> None:
-        self._activity = text
-        self._activity_at = self._board.clock()
+    def _say(self, line: str, turn: int | None = None) -> None:
+        # 这一轮模型自己说过话了，就不用模板盖掉它
+        if turn is not None and turn == self._said_turn:
+            return
+        self._line = line
+        self._line_at = self._board.clock()
+
+    def _log(self, label: str) -> None:
+        self._history.append((self._board.clock(), label))
+        del self._history[:-HISTORY_ITEMS]
 
     def on_step(self, step: dict[str, Any]) -> None:
         """传给 review_pull_request 的 on_step。只记数据，不发请求。"""
@@ -141,43 +213,95 @@ class ProgressComment:
         kind = step.get("kind")
         if kind == "workspace":
             self._root = str(step.get("root") or "").replace("\\", "/")
-            self._changed = list(step.get("files") or [])
-            self._stage = ""
-            self._set_activity("开始读代码")
+            files = list(step.get("files") or [])
+            self._changed, self._changed_count = set(files), len(files)
+            self._phase = "patch"
+            self._say("📄 我先看看补丁，摸清改动范围")
             return
         turn = step.get("turn", 0)
         if turn < self._turn:  # 换了一次尝试，轮数从头算
             self._attempt += 1
+            self._said_turn = -1
+            self._say("🔁 第一次没跑顺，我重新来一遍")
         self._turn = turn
         if kind == "tool_call":
-            tool = step.get("tool")
-            data = step.get("input") or {}
-            if tool == "Read" and isinstance(data.get("file_path"), str):
-                rel = self._relative(data["file_path"])
-                own = next((v for k, v in _OWN_FILES.items() if PurePosixPath(rel).name.startswith(k)), None)
-                if own:
-                    self._set_activity(own)
-                    return
-                if rel not in self._seen:
-                    self._seen.add(rel)
-                    self._reads.append(rel)
-                self._set_activity(f"看 `{_clip(rel, 60)}`")
-            elif tool == "Grep":
-                pattern = _clip(data.get("pattern", ""))
-                self._searches.append(pattern)
-                self._set_activity(f"搜索「{pattern}」")
-            elif tool == "Glob":
-                pattern = _clip(data.get("pattern", ""))
-                self._searches.append(pattern)
-                self._set_activity(f"查找文件 `{pattern}`")
+            self._on_tool(step.get("tool"), step.get("input") or {}, turn)
+        elif kind == "text":
+            said = narration(str(step.get("text") or ""))
+            if said:
+                self._say(said)
+                self._said_turn = turn
+
+    def _on_tool(self, tool: Any, data: dict, turn: int) -> None:
+        if tool == "Read" and isinstance(data.get("file_path"), str):
+            rel = self._relative(data["file_path"])
+            name = PurePosixPath(rel).name
+            own = next((v for k, v in _OWN_FILES.items() if name.startswith(k)), None)
+            if own:
+                line, label = own
+                self._say(line, turn)
+                self._log(f"Read {label}")
+                return
+            self._enter_explore()
+            if rel not in self._seen:
+                self._seen.add(rel)
+                self._reads.append(rel)
+            self._log(f"Read {self._file(rel, short=True)}")  # 只写文件名，完整路径在链接和足迹里
+            if self._turn_reads_turn != turn:
+                self._turn_reads, self._turn_reads_turn = [], turn
+            self._turn_reads.append(rel)
+            if len(self._turn_reads) > 1:
+                names = "、".join(self._file(r, short=True) for r in self._turn_reads[:2])
+                more = " 等" if len(self._turn_reads) > 2 else ""
+                self._say(f"👀 我在同时看 {len(self._turn_reads)} 个文件：{names}{more}", turn)
             else:
-                self._set_activity(f"调用 {tool}")
-        elif kind in ("thinking", "text"):
-            self._set_activity("分析中")
-        elif kind == "wrap_up":
-            self._set_activity("整理结论")
+                self._say(self._read_line(rel), turn)
+        elif tool in ("Grep", "Glob"):
+            self._enter_explore()
+            pattern = _clip(data.get("pattern", ""))
+            self._searches.append((tool, pattern))
+            self._log(f"{tool} `{pattern}`")
+            if tool == "Grep":
+                self._say(f"🔍 我在全仓库搜 `{pattern}` 的用法", turn)
+            else:
+                self._say(f"🗂️ 我在找文件 `{pattern}`", turn)
+        elif tool:
+            self._log(str(tool))
+            self._say(f"🛠️ 我在用 {tool}", turn)
+
+    def _read_line(self, rel: str) -> str:
+        name = self._file(rel, short=True)
+        if _TEST_PATH.search(rel):
+            return f"🧪 我在看测试 {name}"
+        if _DOC_PATH.search(rel):
+            return f"📚 我在看文档 {name}"
+        if rel in self._changed:
+            return f"👀 我在看改动的文件 {name}"
+        return f"🔗 我在看相关代码 {name}"
+
+    def _file(self, rel: str, limit: int = 60, *, short: bool = False) -> str:
+        """文件名；平台给了链接规则就做成链接，指向这次评审的提交。short 只显示文件名。"""
+        url = self._board.file_url(self.job, rel) if self._board.file_url else None
+        label = f"`{_clip(PurePosixPath(rel).name if short else rel, limit)}`"
+        return f"[{label}]({url})" if url else label
+
+    def _enter_explore(self) -> None:
+        if self._phase == "patch":
+            self._phase = "explore"
+            self._explore_at = self._board.clock()
 
     # ---- 展示 ----
+
+    def progress_bar(self) -> str:
+        if self._phase == "checkout":
+            fraction = 0.05
+        elif self._phase == "patch":
+            fraction = 0.15
+        else:
+            elapsed = self._board.clock() - self._explore_at
+            fraction = 0.25 + 0.65 * (1 - math.exp(-elapsed / EASE_SECONDS))
+        filled = min(BAR_CELLS - 1, round(BAR_CELLS * fraction))
+        return "▓" * filled + "░" * (BAR_CELLS - filled)
 
     def render(self) -> str:
         board = self._board
@@ -185,19 +309,21 @@ class ProgressComment:
         head = f"**AI 评审进行中** · 已用时 {_format_duration(now - self._started)}"
         if self._attempt > 1:
             head += f" · 第 {self._attempt} 次尝试"
-        lines = [head, ""]
-        if self._stage:
-            lines.append(self._stage)
-        else:
-            total = len(self._changed)
-            if total:
-                looked = len(self._seen & set(self._changed))
-                filled = round(BAR_CELLS * looked / total)
-                lines.append(f"本次改了 {total} 个文件，已看 {looked} 个 `{'▓' * filled}{'░' * (BAR_CELLS - filled)}`")
-            if self._activity:
-                lines.append(f"最近：{self._activity}（{_ago(now - self._activity_at)}）")
-        lines += ["", f"开始于 {self._started_at}，最后更新 {board.wall()}（北京时间），每分钟刷新。"]
-        return "\n\n".join(line for line in lines if line) + "\n"
+        line = self._line
+        if self._phase != "checkout" and now - self._line_at > IDLE_SECONDS:
+            line = "🤔 我在想想这些改动会影响到哪里"
+        lines = [head, f"`{self.progress_bar()}`", line]
+        if self._phase != "checkout":
+            # 不做「已看 x/总数」：模型多半通过补丁看改动，不会逐个打开变更文件，比例会一直很低
+            did = "、".join(part for part in (f"读了 {len(self._reads)} 个文件" if self._reads else "",
+                                              f"搜索 {len(self._searches)} 次" if self._searches else "") if part)
+            lines.append(f"本次改了 {self._changed_count} 个文件" + (f"，已{did}" if did else ""))
+        lines.append(f"开始于 {self._started_at}，最后更新 {board.wall()}，每分钟刷新")
+        body = "\n\n".join(lines) + "\n"
+        if self._history:
+            items = [f"- {label} · {_ago(now - at)}" for at, label in reversed(self._history)]
+            body += "\n<details>\n<summary>最近的步骤</summary>\n\n" + "\n".join(items) + "\n\n</details>\n"
+        return body
 
     def footprint(self, style: Footprint) -> str:
         if style == "none" or (not self._reads and not self._searches):
@@ -208,7 +334,10 @@ class ProgressComment:
         summary = f"评审足迹：{did}，用时 {used}"
         if style == "line":
             return f"\n\n{summary}\n"
-        items = [f"- 读 `{path}`" for path in self._reads] + [f"- 搜索「{p}」" for p in self._searches]
+        # 看 PR 的都是开发，直接用工具名
+        items = [f"- Read {self._file(path, 120)}" for path in self._reads] + [f"- {tool} `{p}`" for tool, p in self._searches]
+        if len(items) > FOOTPRINT_ITEMS:
+            items = items[:FOOTPRINT_ITEMS] + [f"- ……另有 {len(items) - FOOTPRINT_ITEMS} 条"]
         return f"\n\n<details>\n<summary>{summary}</summary>\n\n" + "\n".join(items) + "\n\n</details>\n"
 
     # ---- 生命周期 ----
@@ -243,8 +372,11 @@ class ProgressComment:
     async def finish(self, body: str, *, footprint: bool = True) -> None:
         """把评论改成最终结果；改不了就发一条新评论，保证结果不丢。"""
         await self._stop()
-        if footprint:
-            body = body.rstrip("\n") + self.footprint(self._board.footprint)
+        trail = self.footprint(self._board.footprint) if footprint else ""
+        if trail:
+            # 足迹放在脚标上面，脚标留在最后
+            head, sep, foot = body.rpartition("\n---\n")
+            body = (head.rstrip("\n") + trail + "\n" + sep + foot) if sep else (body.rstrip("\n") + trail)
         await self._board.close(self.job, self._slot, body)
 
     async def cancelled(self) -> None:
@@ -257,16 +389,21 @@ class ProgressComment:
 
 class ProgressBoard:
     def __init__(self, post: PostComment, update: UpdateComment, *, queue: ReviewQueue | None = None,
-                 interval: float = 60.0, footprint: Footprint = "details", tz: tzinfo = BEIJING,
+                 interval: float = 60.0, footprint: Footprint = "details",
+                 file_url: Callable[[Job, str], str | None] | None = None, tz: tzinfo = BEIJING,
                  clock: Callable[[], float] = time.monotonic,
                  now: Callable[[tzinfo], datetime] = datetime.now):
         """footprint：结果下面的评审足迹。"details" 是可折叠的完整清单（平台要支持 <details>），
-        "line" 只写一行摘要，"none" 不写。"""
+        "line" 只写一行摘要，"none" 不写。
+
+        file_url(job, 相对路径) 返回文件在平台上的网址，进度和足迹里的文件名就会变成链接，
+        Gitee / GitHub 直接传 file_url=blob_url。不传就不加链接。"""
         self._post = post
         self._update = update
         self.queue = queue
         self.interval = interval
         self.footprint = footprint
+        self.file_url = file_url
         self._tz = tz
         self.clock = clock
         self._now = now
@@ -312,7 +449,7 @@ class ProgressBoard:
             detail = "，".join(part for part in (f"{running} 个评审中" if running else "",
                                                   f"{waiting} 个等待中" if waiting else "") if part)
             line = f"**AI 评审排队中** · 前面还有 {ahead} 个 PR（{detail}）"
-        return f"{line}\n\n最后更新 {self.wall()}（北京时间）。\n"
+        return f"{line}\n\n最后更新 {self.wall()}。\n"
 
     async def _write_queued(self, job: Job) -> None:
         slot = self._slots.get(job.review_id)

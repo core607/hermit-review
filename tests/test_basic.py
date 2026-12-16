@@ -197,14 +197,24 @@ class ResultTest(unittest.TestCase):
             await progress.finish("结果正文")
             return calls
 
+        from hermit_review.platforms.base import PullRequest
+        from hermit_review.progress import blob_url
+        pr = PullRequest(key="k", number="1", repo_url="http://u:t@10.0.0.1/ns/repo.git",
+                         source_branch="f", target_branch="m")
+        self.assertEqual(blob_url(Job("k", "abc", pr), "src/a b.py"), "http://10.0.0.1/ns/repo/blob/abc/src/a%20b.py")
+        self.assertIsNone(blob_url(Job("k", "abc", pr.__class__(key="k", number="1", repo_url="git@x:ns/r.git",
+                                                               source_branch="f", target_branch="m")), "a.py"))
+
         calls = asyncio.run(normal())
         self.assertIn("马上开始", calls[0][2])
         self.assertIn("前面还有 2 个 PR（1 个评审中，1 个等待中）", calls[1][2])
         bodies = [c[2] for c in calls if c[0] == "update"]
-        self.assertTrue(any("本次改了 2 个文件，已看 1 个" in body and "最近：搜索「calc」" in body for body in bodies))
+        self.assertTrue(any("本次改了 2 个文件，已读了 1 个文件、搜索 1 次" in body and "🔍 我在全仓库搜 `calc` 的用法" in body and "- Grep `calc` · 刚刚" in body for body in bodies))
         self.assertTrue(bodies[-1].startswith("结果正文"))
+        self.assertNotIn("北京时间", "".join(bodies))
         self.assertIn("<summary>评审足迹：读了 1 个文件、搜索 1 次", bodies[-1])
-        self.assertIn("- 读 `a.py`", bodies[-1])
+        self.assertIn("- Read `a.py`", bodies[-1])
+        self.assertIn("- Grep `calc`", bodies[-1])
         self.assertNotIn("hermit-diff", "".join(bodies))
 
         async def new_commit():
@@ -236,6 +246,14 @@ class ResultTest(unittest.TestCase):
         self.assertEqual(calls[-1][2], "结果")
         calls = asyncio.run(fallback(fail_final=True))
         self.assertEqual(calls[-1][:3:2], ("post", "结果"))
+
+    def test_narration(self):
+        from hermit_review.progress import narration
+        self.assertEqual(narration("这个文件改了排序。\n\n🔍 我逐个确认一下调用方"), "🔍 我逐个确认一下调用方")
+        self.assertEqual(narration("<think>📄 想想</think>\n👀 我在看 [A](http://x) 和 @all"), "👀 我在看 A 和 @\u200ball")
+        self.assertEqual(narration("🐛 我发现这里有问题"), "")
+        self.assertEqual(narration("只有分析，没有话术"), "")
+        self.assertEqual(narration("<think>📄 还在想"), "")
 
     def test_queue_position(self):
         async def scenario():
