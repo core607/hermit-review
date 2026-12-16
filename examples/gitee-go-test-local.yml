@@ -1,0 +1,27 @@
+# Gitee Go：推到 local 分支就跑一遍测试，不打镜像、不部署。
+# 放到业务仓库的 .workflow/ 下面（文件名随意），提交到 local 分支即生效。
+version: '1.0'
+name: test-local
+displayName: 测试（local 分支）
+triggers:
+  trigger: auto
+  push:
+    branches:
+      include:
+        - local
+stages:
+  - name: stage-test
+    displayName: 测试
+    strategy: naturally
+    trigger: auto
+    steps:
+      - step: build@python
+        name: run_tests
+        displayName: 跑测试
+        pythonVersion: '3.10'        # hermit-review 要求 3.10 及以上；下拉里没有 3.10 就选更高的
+        commands:
+          - python3 --version
+          - git --version
+          - python3 -m pip install -r requirements.txt
+          - python3 -m pip install pytest pytest-asyncio
+          - python3 -m pytest -q
