@@ -36,8 +36,16 @@ _FENCED_JSON = re.compile(
 _JSON_START = re.compile(r'\{(?=\s*["}])')
 
 
+_THINK_END = "</think>"
+
+
 def _extract_json(text: str) -> dict:
-    cleaned = (text or "").strip()
+    cleaned = text or ""
+    # 服务端没开 reasoning parser 时，思考文字会混在正文前面，以 </think> 结尾；
+    # 里面可能有草稿 JSON，只看最后一个 </think> 之后的部分。
+    if _THINK_END in cleaned:
+        cleaned = cleaned.rsplit(_THINK_END, 1)[1]
+    cleaned = cleaned.strip()
     try:
         data = json.loads(cleaned)
     except json.JSONDecodeError:

@@ -16,6 +16,7 @@ hermit_review/
   result.py         容错解析 JSON，排成 Markdown 评论
   review_queue.py   进程内队列：固定 worker、按 PR+提交去重、只评最新提交
   pipeline.py       串起来评审一个 PR（不发评论）
+  progress.py       PR 上的进度评论：先占位，定期改写进度，结束改成结果
   logs.py           日志带评审 ID，按一次请求筛出完整过程
   platforms/
     base.py         平台接口：parse_event / post_comment
@@ -54,6 +55,23 @@ async def on_failure(job, error):
 
 queue = ReviewQueue(handle, on_failure=on_failure)
 ```
+
+## 进度评论
+
+评审要几分钟，PR 页面上看不出它在跑还是卡了。`ProgressComment` 开始时先发一条占位评论，评审中大约每分钟改写一次（第几轮、调用工具几次、读了几个文件、已用时），结束时把这条改成最终结果，PR 上始终只有一条评论：
+
+```python
+progress = ProgressComment(post, update)   # post(body) -> 评论 id；update(评论 id, body)
+await progress.start()
+try:
+    outcome = await review_pull_request(pr, ..., on_step=progress.on_step)
+except Exception as exc:
+    await progress.finish(failure_comment(exc))
+    raise
+await progress.finish(outcome.markdown)
+```
+
+平台不支持改评论时，`update` 直接抛异常就行：结束时会退回发一条新评论。改写进度失败只记日志，不影响评审。
 
 ## 日志
 

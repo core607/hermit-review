@@ -142,6 +142,61 @@ class ResultTest(unittest.TestCase):
         long = failure_comment(RuntimeError("x" * (FAILURE_DETAIL_LIMIT * 2)), detail=True)
         self.assertLess(len(long), FAILURE_DETAIL_LIMIT + 200)
 
+    def test_parse_review_skips_thinking(self):
+        draft = '{"summary": "draft", "findings": [{"title": "old"}]}'
+        final = '{"summary": "final", "findings": [{"title": "new"}]}'
+        review = parse_review(f"let me think\n```json\n{draft}\n```\n</think>\n\n{final}")
+        self.assertEqual(review.summary, "final")
+        self.assertEqual([f.title for f in review.findings], ["new"])
+        with self.assertRaises(ValueError):
+            parse_review(f"{draft}\n</think>\n没有结论")
+
+    def test_progress_comment(self):
+        from datetime import datetime
+        from hermit_review.progress import ProgressComment
+
+        async def scenario(post_id="c1", fail_final_update=False):
+            calls = []
+            clock = [0.0]
+
+            async def post(body):
+                calls.append(("post", body))
+                return post_id
+
+            async def update(comment_id, body):
+                if fail_final_update and body == "结果":
+                    raise RuntimeError("boom")
+                calls.append(("update", comment_id, body))
+
+            progress = ProgressComment(post, update, interval=60, clock=lambda: clock[0],
+                                       now=lambda tz: datetime(2026, 12, 16, 14, 5, tzinfo=tz))
+            await progress.start()
+            progress.on_step({"kind": "tool_call", "turn": 1, "tool": "Read",
+                              "input": {"file_path": "/w/hermit-diff-x.patch"}})
+            clock[0] = 30
+            progress.on_step({"kind": "tool_call", "turn": 2, "tool": "Read", "input": {"file_path": "/w/a.py"}})
+            await asyncio.sleep(0)
+            clock[0] = 61
+            progress.on_step({"kind": "tool_call", "turn": 3, "tool": "Grep", "input": {"pattern": "x"}})
+            progress.on_step({"kind": "text", "turn": 3})  # 上一次还没落地，不重复发
+            await progress.finish("结果")
+            return calls
+
+        calls = asyncio.run(scenario())
+        self.assertEqual([c[0] for c in calls], ["post", "update", "update"])
+        self.assertIn("正在拉取代码", calls[0][1])
+        self.assertIn("开始于 14:05", calls[0][1])
+        self.assertIn("第 3 轮 · 调用工具 3 次 · 读了 1 个文件", calls[1][2])
+        self.assertIn("1 分 1 秒", calls[1][2])
+        self.assertEqual(calls[2], ("update", "c1", "结果"))
+
+        calls = asyncio.run(scenario(post_id=None))
+        self.assertEqual([c[0] for c in calls], ["post", "post"])
+        self.assertEqual(calls[1], ("post", "结果"))
+
+        calls = asyncio.run(scenario(fail_final_update=True))
+        self.assertEqual(calls[-1], ("post", "结果"))
+
     def test_footer_on_review_and_failure(self):
         from hermit_review.logs import review_context
         from hermit_review.pipeline import failure_comment
