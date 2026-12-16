@@ -56,7 +56,7 @@ STOPPED_TEXT = "评审服务重启，这次评审中断了。推送新的提交�
 # 我们自己写进工作区给模型读的文件，不算「看代码」
 _OWN_FILES = {
     "hermit-diff-": (":page_facing_up: 我先看看补丁，摸清改动范围", "补丁"),
-    "hermit-files-": (":card_index_dividers: 我先看看这次改了哪些文件", "变更清单"),
+    "hermit-files-": (":file_folder: 我先看看这次改了哪些文件", "变更清单"),
     "hermit-pr-": (":memo: 我先看看 PR 的标题和描述", "PR 标题和描述"),
 }
 HISTORY_ITEMS = 10   # 进行中折叠显示最近几步
@@ -283,15 +283,15 @@ class ProgressComment:
             if tool == "Grep":
                 self._say(f":mag: 我在全仓库搜 `{pattern}` 的用法", turn)
             else:
-                self._say(f":card_index_dividers: 我在找文件 `{pattern}`", turn)
+                self._say(f":file_folder: 我在找文件 `{pattern}`", turn)
         elif tool:
             self._log(str(tool))
-            self._say(f":hammer_and_wrench: 我在用 {tool}", turn)
+            self._say(f":wrench: 我在用 {tool}", turn)
 
     def _read_line(self, rel: str) -> str:
         name = self._file(rel, short=True)
         if _TEST_PATH.search(rel):
-            return f":test_tube: 我在看测试 {name}"
+            return f":microscope: 我在看测试 {name}"
         if _DOC_PATH.search(rel):
             return f":books: 我在看文档 {name}"
         if rel in self._changed:
@@ -330,7 +330,7 @@ class ProgressComment:
             head += f" · 第 {self._attempt} 次尝试"
         line = self._line
         if self._phase != "checkout" and now - self._line_at > IDLE_SECONDS:
-            line = ":thinking: 我在想想这些改动会影响到哪里"
+            line = ":hourglass_flowing_sand: 我在想想这些改动会影响到哪里"
         lines = [head, f"`{self.progress_bar()}`", line]
         if self._phase != "checkout":
             # 不做「已看 x/总数」：模型多半通过补丁看改动，不会逐个打开变更文件，比例会一直很低
