@@ -1,5 +1,9 @@
-# Gitee Go：推到 local 分支就跑一遍测试，不打镜像、不部署。
+# Gitee Go：推到 local 分支就先构建镜像，再跑测试；不部署。
 # 放到业务仓库的 .workflow/ 下面（文件名随意），提交到 local 分支即生效。
+#
+# 「构建镜像」这一步最省事的做法：把现有 codereviewer-*.yml 里的 build@docker 那一整段原样复制过来，
+# 替换下面的占位段，只改 tag（别和正式流水线的 tag 撞上，免得覆盖正式镜像）。
+# 账号密码、镜像仓库地址、证书都照抄原来的写法，不要明文写进来。
 version: '1.0'
 name: test-local
 displayName: 测试（local 分支）
@@ -10,6 +14,24 @@ triggers:
       include:
         - local
 stages:
+  - name: stage-build
+    displayName: 构建镜像
+    strategy: naturally
+    trigger: auto
+    steps:
+      # ↓↓↓ 占位：换成现有流水线里的 build@docker 整段 ↓↓↓
+      - step: build@docker
+        name: build_docker
+        displayName: 构建镜像
+        type: account
+        repository: <照抄原来的镜像仓库地址>
+        username: <照抄原来的写法>
+        password: <照抄原来的写法>
+        tag: local-${GITEE_PIPELINE_BUILD_NUMBER}   # 用 local- 前缀，和正式镜像分开
+        dockerfile: ./Dockerfile
+        context: ''
+        isCache: true
+      # ↑↑↑ 占位结束 ↑↑↑
   - name: stage-test
     displayName: 测试
     strategy: naturally
