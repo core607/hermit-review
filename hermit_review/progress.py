@@ -325,7 +325,7 @@ class ProgressComment:
         filled = min(BAR_CELLS - 1, round(BAR_CELLS * fraction))
         text = BAR_DONE * filled + BAR_TODO * (BAR_CELLS - filled)
         if self._board.bar_image:
-            return f"![{text}]({self._board.bar_image.format(step=filled)})"  # 图加载不出来时显示字符版
+            return f"![{text}]({self._board.bar_image.format(step=filled, percent=filled * 10)})"  # 图加载不出来时显示字符版
         return text
 
     def render(self) -> str:
@@ -427,8 +427,10 @@ class ProgressBoard:
         file_url(job, 相对路径) 返回文件在平台上的网址，进度和足迹里的文件名就会变成链接，
         Gitee / GitHub 直接传 file_url=blob_url。不传就不加链接。
 
-        bar_image 是进度条图片地址模板，{step} 换成 0–10，比如
-        "https://gitee.example.com/ns/repo/raw/master/assets/progress/bar-{step}.svg"。不传就用字符进度条。"""
+        bar_image 是进度条图片地址模板，{step} 换成 0–10、{percent} 换成 0–100，比如
+        "https://cdn.jsdelivr.net/gh/core607/hermit-review@45e26c8/assets/progress/bar-{step}.svg"（本仓库自带的图），
+        或 "https://progress-bar.xyz/{percent}/?show_text=false"。图片要放在看 PR 的人都能访问的地方。
+        不传就用字符进度条。"""
         self._post = post
         self._update = update
         self.queue = queue
