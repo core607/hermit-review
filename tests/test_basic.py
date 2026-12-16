@@ -178,7 +178,7 @@ class ResultTest(unittest.TestCase):
                 calls.append(("update", comment_id, body))
 
             queue = FakeQueue()
-            board = ProgressBoard(post, update, queue=queue, interval=0.02,
+            board = ProgressBoard(post, update, queue=queue, interval=0.02, min_gap=0,
                                   now=lambda tz: datetime(2026, 12, 16, 14, 5, tzinfo=tz))
             return board, queue, calls
 

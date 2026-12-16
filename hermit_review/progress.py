@@ -143,9 +143,13 @@ def plain_bmp(text: str) -> str:
 class _Slot:
     """一次评审在 PR 上的那条评论。写入串行；结束后 closed，之后的写入直接丢弃。"""
 
-    def __init__(self, post: Callable[[str], Awaitable[Any]], update: Callable[[Any, str], Awaitable[None]]):
+    def __init__(self, post: Callable[[str], Awaitable[Any]], update: Callable[[Any, str], Awaitable[None]],
+                 min_gap: float = 0.0, clock: Callable[[], float] = time.monotonic):
         self.post = post
         self.update = update
+        self.min_gap = min_gap
+        self.clock = clock
+        self.last_write = float("-inf")
         self.comment_id: Any = None
         self.lock = asyncio.Lock()
         self.closed = False
@@ -155,6 +159,7 @@ class _Slot:
             if self.closed or (when is not None and not when()):
                 return False
             body = plain_bmp(body)
+            await self.wait_gap()
             if self.comment_id is None:
                 self.comment_id = await self.post(body)
                 if self.comment_id is None:
@@ -164,7 +169,14 @@ class _Slot:
                     log.info("进度评论已发出，id=%s", self.comment_id)
             else:
                 await self.update(self.comment_id, body)
+            self.last_write = self.clock()
             return True
+
+    async def wait_gap(self) -> None:
+        """同一条评论两次写入至少隔 min_gap 秒：有的平台刚建好的评论马上就改，页面上会暂时看不到它。"""
+        wait = self.last_write + self.min_gap - self.clock()
+        if wait > 0:
+            await asyncio.sleep(wait)
 
 
 class ProgressComment:
@@ -397,7 +409,8 @@ class ProgressComment:
 class ProgressBoard:
     def __init__(self, post: PostComment, update: UpdateComment, *, queue: ReviewQueue | None = None,
                  interval: float = 60.0, footprint: Footprint = "details",
-                 file_url: Callable[[Job, str], str | None] | None = None, tz: tzinfo = BEIJING,
+                 file_url: Callable[[Job, str], str | None] | None = None, min_gap: float = 5.0,
+                 tz: tzinfo = BEIJING,
                  clock: Callable[[], float] = time.monotonic,
                  now: Callable[[tzinfo], datetime] = datetime.now):
         """footprint：结果下面的评审足迹。"details" 是可折叠的完整清单（平台要支持 <details>），
@@ -411,6 +424,7 @@ class ProgressBoard:
         self.interval = interval
         self.footprint = footprint
         self.file_url = file_url
+        self.min_gap = min_gap
         self._tz = tz
         self.clock = clock
         self._now = now
@@ -425,7 +439,7 @@ class ProgressBoard:
         slot = self._slots.get(job.review_id)
         if slot is None:
             slot = _Slot(lambda body: self._post(job, body),
-                         lambda comment_id, body: self._update(job, comment_id, body))
+                         lambda comment_id, body: self._update(job, comment_id, body), self.min_gap)
             self._slots[job.review_id] = slot
         return slot
 
@@ -438,6 +452,7 @@ class ProgressBoard:
                 return  # 已经结束过了
             slot.closed = True
             body = plain_bmp(body)
+            await slot.wait_gap()
             if slot.comment_id is not None:
                 try:
                     await slot.update(slot.comment_id, body)
@@ -447,6 +462,12 @@ class ProgressBoard:
                     log.exception("改写进度评论失败，改为发新评论")
             await slot.post(body)
             log.info("已发出结果评论")
+
+    async def _close_quietly(self, job: Job, slot: _Slot, body: str) -> None:
+        try:
+            await self.close(job, slot, body)
+        except Exception:
+            log.warning("改写被取代的排队评论失败", exc_info=True)
 
     def queue_text(self, job: Job) -> str:
         running, waiting = (self.queue.position(job.review_id) if self.queue else None) or (0, 0)
@@ -479,10 +500,8 @@ class ProgressBoard:
                 self._last_queue_text.pop(review_id, None)
                 slot = self._slots.get(review_id)
                 if slot is not None:
-                    try:
-                        await self.close(queued, slot, SUPERSEDED_TEXT)
-                    except Exception:
-                        log.warning("改写被取代的排队评论失败", exc_info=True)
+                    # 放到后台：可能要等写入间隔，别拖慢 webhook 的响应
+                    asyncio.get_running_loop().create_task(self._close_quietly(queued, slot, SUPERSEDED_TEXT))
         self._slot_for(job)
         self._queued[job.review_id] = job
         await self._write_queued(job)
