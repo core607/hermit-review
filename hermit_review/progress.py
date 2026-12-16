@@ -61,7 +61,7 @@ _OWN_FILES = {
 }
 HISTORY_ITEMS = 10   # 进行中折叠显示最近几步
 IDLE_SECONDS = 90    # 这么久没有新动作，就显示「在想」
-IDLE_LINE = ":hourglass_flowing_sand: AI 正在整理思路，把读到的代码串起来"
+_PHASES = ("checkout", "patch", "changed", "explore")  # 拉代码 → 读补丁 → 读改动的代码 → 查影响范围
 _TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec)/|(Tests?|_test|\.test|\.spec)\.[^/]+$")
 _DOC_PATH = re.compile(r"\.(md|rst|adoc|txt)$|(^|/)(docs?|notes)/", re.IGNORECASE)
 
@@ -69,6 +69,11 @@ _DOC_PATH = re.compile(r"\.(md|rst|adoc|txt)$|(^|/)(docs?|notes)/", re.IGNORECAS
 def _clip(text: str, limit: int = 40) -> str:
     text = " ".join(str(text).split())
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _minutes(seconds: float) -> str:
+    """进度里的时长统一按分钟写，一位小数：0.4 分钟、3.5 分钟。"""
+    return f"{max(0.1, seconds / 60):.1f} 分钟"
 
 
 def _ago(seconds: float) -> str:
@@ -199,10 +204,12 @@ class ProgressComment:
         self._searches: list[tuple[str, str]] = []
         self._turn = 0
         self._attempt = 1
-        self._phase = "checkout"  # checkout → patch → explore
+        self._phase = "checkout"  # 只往前走，见 _PHASES
+        self._changed_reads: set[str] = set()
+        self._other_reads: set[str] = set()
+        self._active_at = self._started  # 最近一次调工具或说话的时间，用来算「这一轮想了多久」
         self._explore_at = self._started
         self._line = ":inbox_tray: AI 正在拉取代码"  # 「AI 正在…」那句：模板填空，模型按格式说了话就用它的
-        self._line_at = self._started
         self._said_turn = -1
         self._turn_reads: list[str] = []  # 当前这一轮读的文件，用来说「同时看 N 个」
         self._turn_reads_turn = -1
@@ -222,7 +229,6 @@ class ProgressComment:
         if turn is not None and turn == self._said_turn:
             return
         self._line = line
-        self._line_at = self._board.clock()
 
     def _log(self, label: str) -> None:
         self._history.append((self._board.clock(), label))
@@ -241,6 +247,8 @@ class ProgressComment:
             self._say(":page_facing_up: AI 正在看补丁，摸清改动范围")
             return
         turn = step.get("turn", 0)
+        if kind in ("tool_call", "text"):
+            self._active_at = self._board.clock()
         if turn < self._turn:  # 换了一次尝试，轮数从头算
             self._attempt += 1
             self._said_turn = -1
@@ -264,7 +272,12 @@ class ProgressComment:
                 self._say(line, turn)
                 self._log(f"Read {label}")
                 return
-            self._enter_explore()
+            if rel in self._changed:
+                self._advance("changed")
+                self._changed_reads.add(rel)
+            else:
+                self._advance("explore")
+                self._other_reads.add(rel)
             if rel not in self._seen:
                 self._seen.add(rel)
                 self._reads.append(rel)
@@ -279,7 +292,7 @@ class ProgressComment:
             else:
                 self._say(self._read_line(rel), turn)
         elif tool in ("Grep", "Glob"):
-            self._enter_explore()
+            self._advance("explore")
             pattern = _clip(data.get("pattern", ""))
             self._searches.append((tool, pattern))
             self._log(f"{tool} `{pattern}`")
@@ -307,10 +320,13 @@ class ProgressComment:
         label = f"`{_clip(PurePosixPath(rel).name if short else rel, limit)}`"
         return f"[{label}]({url})" if url else label
 
-    def _enter_explore(self) -> None:
-        if self._phase == "patch":
-            self._phase = "explore"
-            self._explore_at = self._board.clock()
+    def _advance(self, phase: str) -> None:
+        """阶段只往前走：模型回头再翻改动的文件，清单不会倒退。"""
+        if _PHASES.index(phase) <= _PHASES.index(self._phase):
+            return
+        if self._phase in ("checkout", "patch"):
+            self._explore_at = self._board.clock()  # 进度条从这里开始按时间慢慢走
+        self._phase = phase
 
     # ---- 展示 ----
 
@@ -318,10 +334,10 @@ class ProgressComment:
         if self._phase == "checkout":
             fraction = 0.1  # 一开始就亮一格，看得出已经动起来了
         elif self._phase == "patch":
-            fraction = 0.15
+            fraction = 0.2
         else:
             elapsed = self._board.clock() - self._explore_at
-            fraction = 0.25 + 0.65 * (1 - math.exp(-elapsed / EASE_SECONDS))
+            fraction = 0.3 + 0.6 * (1 - math.exp(-elapsed / EASE_SECONDS))
         filled = min(BAR_CELLS - 1, round(BAR_CELLS * fraction))
         text = BAR_DONE * filled + BAR_TODO * (BAR_CELLS - filled)
         image = self._board.bar_image
@@ -331,15 +347,20 @@ class ProgressComment:
         return text
 
     def checklist(self) -> str:
-        """步骤清单：做完的打勾，正在做的加粗。「给出结论」做完时这条评论就换成正式结果了，所以不会打勾。"""
+        """步骤清单：做完的打勾，正在做的加粗。写结论时这条评论直接换成正式结果，所以最后一项不会打勾。
+
+        步骤按实测的评审路线定：先读 PR 描述和补丁，再读改动的文件，最后搜调用方、读相关代码。
+        测试和文档不是每次都看，不单列，算在「查影响范围」里。"""
         # 不做「已看 x/总数」：模型多半通过补丁看改动，不会逐个打开变更文件，比例会一直很低
-        did = "，".join(part for part in (f"已读 {len(self._reads)} 个文件" if self._reads else "",
-                                          f"搜索 {len(self._searches)} 次" if self._searches else "") if part)
+        explored = "，".join(part for part in (
+            f"读了 {len(self._other_reads)} 个文件" if self._other_reads else "",
+            f"搜索 {len(self._searches)} 次" if self._searches else "") if part)
         steps = [("拉取代码", ""),
-                 ("阅读补丁和 PR 描述", f"本次改了 {self._changed_count} 个文件" if self._phase != "checkout" else ""),
-                 ("查看相关代码", did),
-                 ("给出结论", "")]
-        current = {"checkout": 0, "patch": 1, "explore": 2}[self._phase]
+                 ("读 PR 和补丁", f"改了 {self._changed_count} 个文件" if self._phase != "checkout" else ""),
+                 ("读改动的代码", f"{len(self._changed_reads)} 个文件" if self._changed_reads else ""),
+                 ("查影响范围", explored),
+                 ("写结论", "")]
+        current = _PHASES.index(self._phase)
         items = []
         for index, (name, note) in enumerate(steps):
             label = f"**{name}**" if index == current else name
@@ -349,18 +370,19 @@ class ProgressComment:
     def render(self) -> str:
         board = self._board
         now = board.clock()
-        head = f"**AI 评审进行中** · 已用时 {_format_duration(now - self._started)}"
+        head = f"**AI 评审进行中** · 已用时 {_minutes(now - self._started)}"
         if self._attempt > 1:
             head += f" · 第 {self._attempt} 次尝试"
         line = self._line
-        if self._phase != "checkout" and now - self._line_at > IDLE_SECONDS:
-            line = IDLE_LINE
+        if self._phase != "checkout" and now - self._active_at > IDLE_SECONDS:
+            # 实测一轮长考常有两三分钟，最长近七分钟；写出想了多久，免得像卡住了
+            line = f":hourglass_flowing_sand: AI 正在思考，这一轮已想了 {_minutes(now - self._active_at)}"
         # 顺序：状态和用时 → 步骤清单 → 进度条 → AI 此刻在做什么（引用块，一眼看出是 AI 的动作）→ 时间
         bar = self.progress_bar()
         if not self._board.bar_image:
             bar = "### " + bar  # 字符条放大成标题字号，显示器上才看得清
         lines = [head, self.checklist(), bar, f"> {line}"]
-        lines.append(f"{self._started_at} 开始 · {board.wall()} 更新 · 每分钟刷新")
+        lines.append(f"{self._started_at} 开始 · {board.wall()} 更新")
         body = "\n\n".join(lines) + "\n"
         if self._history:
             items = [f"- {label} · {_ago(now - at)}" for at, label in reversed(self._history)]
