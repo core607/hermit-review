@@ -133,6 +133,10 @@ class ReviewQueue:
         """查询活跃任务及最近结束的任务；未接收或已淘汰的 ID 返回 None。"""
         return self._active_status.get(review_id) or self._terminal_status.get(review_id)
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     def position(self, review_id: str) -> tuple[int, int] | None:
         """排队中的评审前面有几个：(正在评审的数量, 排在它前面等待的数量)。不在排队就返回 None。"""
         for index, job in enumerate(self._pending.values()):

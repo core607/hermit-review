@@ -1,6 +1,6 @@
 """PR 上的进度评论：入队就发一条占位，排队时显示前面还有几个 PR，评审中每分钟刷新
-「已看几个变更文件、最近在做什么」，结束时把这条改成最终结果。同一个 PR 推了新提交，
-新评审接管同一条评论，PR 上始终只有一条。
+「已看几个变更文件、最近在做什么」，结束时把这条改成最终结果。每次评审各用各的评论：
+同一个 PR 推了新提交，旧的那条改成「已取消」，新提交另发一条。
 
 用法（发评论、改评论由平台胶水提供，post(job, body) 返回评论 id）：
 
@@ -46,7 +46,8 @@ Footprint = Literal["details", "line", "none"]
 # 容器里常常没有 tzdata，也常常是 UTC，所以用固定的东八区，不依赖系统时区。
 BEIJING = timezone(timedelta(hours=8))
 BAR_CELLS = 10
-CANCELLED_TEXT = "这次评审已取消，推送新的提交会重新评审。"
+SUPERSEDED_TEXT = "PR 有了新的提交，这次评审已取消，会按最新的提交重新评审。"
+STOPPED_TEXT = "评审服务重启，这次评审中断了。推送新的提交会重新评审。"
 
 # 我们自己写进工作区给模型读的文件，不算「看代码」
 _OWN_FILES = {"hermit-diff-": "读 PR 的补丁", "hermit-files-": "读变更文件清单", "hermit-pr-": "读 PR 标题和描述"}
@@ -75,20 +76,18 @@ def changed_paths(manifest: str) -> list[str]:
 
 
 class _Slot:
-    """PR 上的那一条评论。owner 是当前有权写它的评审 ID；新提交接管后，旧评审的写入直接丢弃。"""
+    """一次评审在 PR 上的那条评论。写入串行；结束后 closed，之后的写入直接丢弃。"""
 
-    def __init__(self, post: Callable[[str], Awaitable[Any]], update: Callable[[Any, str], Awaitable[None]],
-                 owner: str):
+    def __init__(self, post: Callable[[str], Awaitable[Any]], update: Callable[[Any, str], Awaitable[None]]):
         self.post = post
         self.update = update
-        self.owner = owner
         self.comment_id: Any = None
         self.lock = asyncio.Lock()
         self.closed = False
 
-    async def write(self, owner: str, body: str, when: Callable[[], bool] | None = None) -> bool:
+    async def write(self, body: str, when: Callable[[], bool] | None = None) -> bool:
         async with self.lock:  # 串行写，旧进度不会晚到、盖掉新内容
-            if self.closed or owner != self.owner or (when is not None and not when()):
+            if self.closed or (when is not None and not when()):
                 return False
             if self.comment_id is None:
                 self.comment_id = await self.post(body)
@@ -216,7 +215,7 @@ class ProgressComment:
 
     async def _write(self, body: str) -> None:
         try:
-            if await self._slot.write(self.job.review_id, body):
+            if await self._slot.write(body):
                 log.debug("进度已更新")
         except Exception:
             log.warning("更新进度评论失败", exc_info=True)
@@ -246,32 +245,19 @@ class ProgressComment:
         await self._stop()
         if footprint:
             body = body.rstrip("\n") + self.footprint(self._board.footprint)
-        slot = self._slot
-        if not self._board.release(self.job, slot):
-            log.info("评论已被同一 PR 的新评审接管，不再写入")
-            return
-        async with slot.lock:
-            slot.closed = True
-            if slot.comment_id is not None:
-                try:
-                    await slot.update(slot.comment_id, body)
-                    log.info("进度评论已改成最终结果")
-                    return
-                except Exception:
-                    log.exception("改写进度评论失败，改为发新评论")
-            await slot.post(body)
-            log.info("已发出结果评论")
+        await self._board.close(self.job, self._slot, body)
 
     async def cancelled(self) -> None:
-        """评审被取消。被新提交取代时什么都不写（评论已经归新评审），其他情况写上已取消。"""
+        """评审被取消：被新提交取代，或服务在停。"""
         await self._stop()
-        if self._slot.owner == self.job.review_id:
-            await self.finish(CANCELLED_TEXT, footprint=False)
+        queue = self._board.queue
+        text = STOPPED_TEXT if queue is not None and queue.closed else SUPERSEDED_TEXT
+        await self.finish(text, footprint=False)
 
 
 class ProgressBoard:
     def __init__(self, post: PostComment, update: UpdateComment, *, queue: ReviewQueue | None = None,
-                 interval: float = 60.0, footprint: Footprint = "line", tz: tzinfo = BEIJING,
+                 interval: float = 60.0, footprint: Footprint = "details", tz: tzinfo = BEIJING,
                  clock: Callable[[], float] = time.monotonic,
                  now: Callable[[tzinfo], datetime] = datetime.now):
         """footprint：结果下面的评审足迹。"details" 是可折叠的完整清单（平台要支持 <details>），
@@ -284,7 +270,7 @@ class ProgressBoard:
         self._tz = tz
         self.clock = clock
         self._now = now
-        self._slots: dict[str, _Slot] = {}   # pr_key → 评论
+        self._slots: dict[str, _Slot] = {}   # review_id → 这次评审的评论
         self._queued: dict[str, Job] = {}    # review_id → 排队中的评审
         self._last_queue_text: dict[str, str] = {}
 
@@ -292,26 +278,30 @@ class ProgressBoard:
         return self._now(self._tz).strftime("%H:%M")
 
     def _slot_for(self, job: Job) -> _Slot:
-        slot = self._slots.get(job.pr_key)
-        if slot is None or slot.closed:
+        slot = self._slots.get(job.review_id)
+        if slot is None:
             slot = _Slot(lambda body: self._post(job, body),
-                         lambda comment_id, body: self._update(job, comment_id, body), job.review_id)
-            self._slots[job.pr_key] = slot
-        else:
-            # 同一个 PR 的新提交：接管这条评论，旧评审之后的写入都会被丢弃
-            for review_id, queued in list(self._queued.items()):
-                if queued.pr_key == job.pr_key:
-                    del self._queued[review_id]
-            slot.owner = job.review_id
+                         lambda comment_id, body: self._update(job, comment_id, body))
+            self._slots[job.review_id] = slot
         return slot
 
-    def release(self, job: Job, slot: _Slot) -> bool:
-        """评审结束：还拥有这条评论就返回 True，并把它从看板上摘掉。"""
-        if slot.owner != job.review_id:
-            return False
-        if self._slots.get(job.pr_key) is slot:
-            del self._slots[job.pr_key]
-        return True
+    async def close(self, job: Job, slot: _Slot, body: str) -> None:
+        """把评论改成最终内容；改不了就发一条新评论，保证结果不丢。"""
+        if self._slots.get(job.review_id) is slot:
+            del self._slots[job.review_id]
+        async with slot.lock:
+            if slot.closed and slot.comment_id is not None:
+                return  # 已经结束过了
+            slot.closed = True
+            if slot.comment_id is not None:
+                try:
+                    await slot.update(slot.comment_id, body)
+                    log.info("进度评论已改成最终内容")
+                    return
+                except Exception:
+                    log.exception("改写进度评论失败，改为发新评论")
+            await slot.post(body)
+            log.info("已发出结果评论")
 
     def queue_text(self, job: Job) -> str:
         running, waiting = (self.queue.position(job.review_id) if self.queue else None) or (0, 0)
@@ -325,19 +315,29 @@ class ProgressBoard:
         return f"{line}\n\n最后更新 {self.wall()}（北京时间）。\n"
 
     async def _write_queued(self, job: Job) -> None:
-        slot = self._slots.get(job.pr_key)
+        slot = self._slots.get(job.review_id)
         text = self.queue_text(job)
         if slot is None or self._last_queue_text.get(job.review_id) == text:
             return
         try:
-            # 拿到锁时可能已经开始评审了，那就别再写回「排队中」
-            if await slot.write(job.review_id, text, when=lambda: job.review_id in self._queued):
+            # 拿到锁时可能已经开始评审或被取代了，那就别再写「排队中」
+            if await slot.write(text, when=lambda: job.review_id in self._queued):
                 self._last_queue_text[job.review_id] = text
         except Exception:
             log.warning("更新排队评论失败", exc_info=True)
 
     async def enqueued(self, job: Job) -> None:
-        """queue.submit 返回 True 之后调用：发排队占位，或接管同一 PR 已有的评论。"""
+        """queue.submit 返回 True 之后调用：发排队占位。同一 PR 还在排队的旧提交改成「已取消」。"""
+        for review_id, queued in list(self._queued.items()):
+            if queued.pr_key == job.pr_key and review_id != job.review_id:
+                del self._queued[review_id]
+                self._last_queue_text.pop(review_id, None)
+                slot = self._slots.get(review_id)
+                if slot is not None:
+                    try:
+                        await self.close(queued, slot, SUPERSEDED_TEXT)
+                    except Exception:
+                        log.warning("改写被取代的排队评论失败", exc_info=True)
         self._slot_for(job)
         self._queued[job.review_id] = job
         await self._write_queued(job)
@@ -348,13 +348,10 @@ class ProgressBoard:
             await self._write_queued(job)
 
     def begin(self, job: Job) -> ProgressComment:
-        """handler 一开始调用：评论转为「进行中」，开始每分钟刷新。"""
+        """handler 一开始调用：评论转为「进行中」，开始每分钟刷新。没经过 enqueued 的会新发一条。"""
         self._queued.pop(job.review_id, None)
         self._last_queue_text.pop(job.review_id, None)
-        slot = self._slots.get(job.pr_key)
-        if slot is None or slot.closed or slot.owner != job.review_id:
-            slot = self._slot_for(job)
-        progress = ProgressComment(job, slot, self)
+        progress = ProgressComment(job, self._slot_for(job), self)
         progress.start()
         asyncio.get_running_loop().create_task(self.refresh_queue())
         return progress

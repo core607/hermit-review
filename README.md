@@ -62,8 +62,8 @@ queue = ReviewQueue(handle, on_failure=on_failure)
 
 - 排队中：「前面还有 2 个 PR（1 个评审中，1 个等待中）」，前面每开始一个评审就更新一次。
 - 评审中：每分钟刷新「本次改了 12 个文件，已看 7 个 ▓▓▓▓▓▓░░░░」和「最近：看 `src/Order.java`（2 分钟前）」。最近一步很久没变，说明模型在长考或卡住了。
-- 结束：改成评审结果，下面附一行评审足迹（`footprint="details"` 时是可折叠的完整清单）；失败、取消也改成对应说明。
-- 同一个 PR 推了新提交，新评审接管这条评论，PR 上始终只有一条。
+- 结束：改成评审结果，下面附可折叠的评审足迹（读了哪些文件、搜了什么；`footprint="line"` 只写一行摘要）；失败、取消也改成对应说明。
+- 每次评审各用各的评论：同一个 PR 推了新提交，旧的那条改成「已取消」，新提交另发一条，用户在中间加的评论不会被打乱。
 
 ```python
 board = ProgressBoard(post, update, queue=queue)   # post(job, body) -> 评论 id；update(job, 评论 id, body)

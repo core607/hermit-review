@@ -160,6 +160,7 @@ class ResultTest(unittest.TestCase):
         class FakeQueue:
             def __init__(self):
                 self.positions = {}
+                self.closed = False
 
             def position(self, review_id):
                 return self.positions.get(review_id)
@@ -202,23 +203,25 @@ class ResultTest(unittest.TestCase):
         bodies = [c[2] for c in calls if c[0] == "update"]
         self.assertTrue(any("本次改了 2 个文件，已看 1 个" in body and "最近：搜索「calc」" in body for body in bodies))
         self.assertTrue(bodies[-1].startswith("结果正文"))
-        self.assertIn("评审足迹：读了 1 个文件、搜索 1 次", bodies[-1])
+        self.assertIn("<summary>评审足迹：读了 1 个文件、搜索 1 次", bodies[-1])
+        self.assertIn("- 读 `a.py`", bodies[-1])
         self.assertNotIn("hermit-diff", "".join(bodies))
 
-        async def takeover():
+        async def new_commit():
             board, _, calls = make_board()
-            old, new = Job("p#1", "a" * 40, None), Job("p#1", "b" * 40, None)
-            await board.enqueued(old)
-            progress = board.begin(old)
+            running, queued, newest = (Job("p#1", c * 40, None) for c in "abc")
+            await board.enqueued(running)
+            progress = board.begin(running)
             await asyncio.sleep(0.01)
-            await board.enqueued(new)       # 新提交接管同一条评论
-            await progress.cancelled()      # 旧评审被取消，不写「已取消」
-            await board.begin(new).finish("结果新")
+            await board.enqueued(queued)    # 运行中的旧提交由 handler 的 cancelled() 收尾
+            await progress.cancelled()
+            await board.enqueued(newest)    # 还在排队的旧提交直接改成已取消
+            await board.begin(newest).finish("结果新")
             return calls
 
-        calls = asyncio.run(takeover())
-        self.assertEqual([c[0] for c in calls].count("post"), 1)
-        self.assertFalse(any("已取消" in c[-1] for c in calls))
+        calls = asyncio.run(new_commit())
+        self.assertEqual([c[0] for c in calls].count("post"), 3)  # 每次评审各一条
+        self.assertEqual(sum("这次评审已取消" in c[-1] for c in calls), 2)
         self.assertTrue(calls[-1][2].startswith("结果新"))
 
         async def fallback(**kwargs):
