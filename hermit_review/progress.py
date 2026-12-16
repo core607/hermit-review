@@ -80,8 +80,8 @@ def _ago(seconds: float) -> str:
 
 NARRATION_LIMIT = 40
 BAR_CELLS = 10
-# 进度条用表情圆点拼：等宽字符太小，表情图标在 Gitee / GitHub 上都有一个字那么大，还带颜色
-BAR_DONE, BAR_TODO = ":large_blue_circle:", ":white_circle:"
+# 默认用字符拼（不依赖平台的表情库）；平台能显示图片的话，传 bar_image 换成 assets/progress 里的进度条图
+BAR_DONE, BAR_TODO = "▰", "▱"
 # 进度条只是个「它在往前走」的直观提示，不是精确进度：拉代码 1 格，读补丁 2 格，
 # 之后按时间慢慢逼近 9 格（大约 EASE_SECONDS 走完三分之二），永远不会提前满格。
 EASE_SECONDS = 180
@@ -323,7 +323,10 @@ class ProgressComment:
             elapsed = self._board.clock() - self._explore_at
             fraction = 0.25 + 0.65 * (1 - math.exp(-elapsed / EASE_SECONDS))
         filled = min(BAR_CELLS - 1, round(BAR_CELLS * fraction))
-        return BAR_DONE * filled + BAR_TODO * (BAR_CELLS - filled)
+        text = BAR_DONE * filled + BAR_TODO * (BAR_CELLS - filled)
+        if self._board.bar_image:
+            return f"![{text}]({self._board.bar_image.format(step=filled)})"  # 图加载不出来时显示字符版
+        return text
 
     def render(self) -> str:
         board = self._board
@@ -414,6 +417,7 @@ class ProgressBoard:
     def __init__(self, post: PostComment, update: UpdateComment, *, queue: ReviewQueue | None = None,
                  interval: float = 60.0, footprint: Footprint = "details",
                  file_url: Callable[[Job, str], str | None] | None = None, min_gap: float = 5.0,
+                 bar_image: str | None = None,
                  tz: tzinfo = BEIJING,
                  clock: Callable[[], float] = time.monotonic,
                  now: Callable[[tzinfo], datetime] = datetime.now):
@@ -421,7 +425,10 @@ class ProgressBoard:
         "line" 只写一行摘要，"none" 不写。
 
         file_url(job, 相对路径) 返回文件在平台上的网址，进度和足迹里的文件名就会变成链接，
-        Gitee / GitHub 直接传 file_url=blob_url。不传就不加链接。"""
+        Gitee / GitHub 直接传 file_url=blob_url。不传就不加链接。
+
+        bar_image 是进度条图片地址模板，{step} 换成 0–10，比如
+        "https://gitee.example.com/ns/repo/raw/master/assets/progress/bar-{step}.svg"。不传就用字符进度条。"""
         self._post = post
         self._update = update
         self.queue = queue
@@ -429,6 +436,7 @@ class ProgressBoard:
         self.footprint = footprint
         self.file_url = file_url
         self.min_gap = min_gap
+        self.bar_image = bar_image
         self._tz = tz
         self.clock = clock
         self._now = now
