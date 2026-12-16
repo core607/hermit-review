@@ -4,7 +4,7 @@
 
 流程：webhook → 入队后立即返回 → worker 拉仓库（部分克隆）→ 本地算 diff → agent 用只读工具读代码 → 解析 JSON → 发成 PR 评论。
 
-现在是最小骨架（实验性，还没在真实 PR 上端到端跑过）：核心模块能单独用、有离线测试；平台适配和服务入口还没写。
+现状：核心模块已在私有化 Gitee 企业版上端到端跑通（拉代码 → 评审 → 进度评论 → 结果评论），但平台适配和服务入口还没进这个仓库，接入时要自己写 webhook 和发评论的胶水代码。
 
 ## 目录
 
@@ -22,7 +22,8 @@ hermit_review/
     base.py         平台接口：parse_event / post_comment
     gitee.py        Gitee 适配（待实现）
 examples/review_once.py   本地手动评审一个 PR
-tests/test_basic.py       离线测试：python -m unittest discover -s tests
+tools/make_progress_bars.py  生成 assets/progress 里的进度条图片（ProgressBoard 的 bar_image 可用）
+tests/                    离线测试：pip install pytest 后 python -m pytest
 ```
 
 ## 设计约束
