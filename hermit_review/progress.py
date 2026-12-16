@@ -34,7 +34,7 @@ import unicodedata
 from urllib.parse import quote
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Sequence
 
 from .result import _format_duration, sanitize
 
@@ -324,8 +324,10 @@ class ProgressComment:
             fraction = 0.25 + 0.65 * (1 - math.exp(-elapsed / EASE_SECONDS))
         filled = min(BAR_CELLS - 1, round(BAR_CELLS * fraction))
         text = BAR_DONE * filled + BAR_TODO * (BAR_CELLS - filled)
-        if self._board.bar_image:
-            return f"![{text}]({self._board.bar_image.format(step=filled, percent=filled * 10)})"  # 图加载不出来时显示字符版
+        image = self._board.bar_image
+        if image:
+            url = image.format(step=filled, percent=filled * 10) if isinstance(image, str) else image[filled]
+            return f"![{text}]({url})"  # 图加载不出来时显示字符版
         return text
 
     def render(self) -> str:
@@ -417,7 +419,7 @@ class ProgressBoard:
     def __init__(self, post: PostComment, update: UpdateComment, *, queue: ReviewQueue | None = None,
                  interval: float = 60.0, footprint: Footprint = "details",
                  file_url: Callable[[Job, str], str | None] | None = None, min_gap: float = 5.0,
-                 bar_image: str | None = None,
+                 bar_image: str | Sequence[str] | None = None,
                  tz: tzinfo = BEIJING,
                  clock: Callable[[], float] = time.monotonic,
                  now: Callable[[tzinfo], datetime] = datetime.now):
@@ -430,6 +432,7 @@ class ProgressBoard:
         bar_image 是进度条图片地址模板，{step} 换成 0–10、{percent} 换成 0–100，比如
         "https://cdn.jsdelivr.net/gh/core607/hermit-review@45e26c8/assets/progress/bar-{step}.svg"（本仓库自带的图），
         或 "https://progress-bar.xyz/{percent}/?show_text=false"。图片要放在看 PR 的人都能访问的地方。
+        也可以直接给 11 个地址的列表（第 n 个是 n/10），适合传到平台上、地址没有规律的图。
         不传就用字符进度条。"""
         self._post = post
         self._update = update
@@ -438,6 +441,8 @@ class ProgressBoard:
         self.footprint = footprint
         self.file_url = file_url
         self.min_gap = min_gap
+        if bar_image is not None and not isinstance(bar_image, str) and len(bar_image) != BAR_CELLS + 1:
+            raise ValueError(f"bar_image 列表要有 {BAR_CELLS + 1} 个地址")
         self.bar_image = bar_image
         self._tz = tz
         self.clock = clock
