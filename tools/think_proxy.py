@@ -1,0 +1,149 @@
+"""本地小代理：把 vLLM（没配 reasoning parser）混在 content 里的思考挪到 reasoning_content，客户端就能折叠思考。
+
+只处理请求里 chat_template_kwargs.enable_thinking 为 true 的对话：回复里第一个 </think> 之前的文字算思考，
+之后的才是正文。其他请求原样转发。只用标准库，Python 3.9+。
+
+用法：
+    python think_proxy.py http://<模型地址> [端口，默认 8765]
+然后把客户端里的模型地址换成 http://127.0.0.1:8765，路径照旧，例如
+    http://<模型地址>/edge/v1/chat/completions  →  http://127.0.0.1:8765/edge/v1/chat/completions
+"""
+import json
+import sys
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+OPEN, CLOSE = "<think>", "</think>"
+SKIP_HEADERS = {"host", "content-length", "accept-encoding", "connection", "transfer-encoding"}
+
+
+class Splitter:
+    """逐段喂入正文，切成（思考, 正文）。标签可能被拆在两段里，所以末尾可能是半个标签的部分先扣住。"""
+
+    def __init__(self):
+        self.thinking, self.started, self.held = True, False, ""
+
+    def feed(self, text):
+        if not self.thinking:
+            return "", text
+        buf = self.held + text
+        if not self.started:
+            # 有的模板让模型自己输出 <think>，有的直接从思考正文开始；开头那个标签收全之前先扣住
+            stripped = buf.lstrip()
+            if OPEN.startswith(stripped):
+                self.held = buf
+                return "", ""
+            self.started = True
+            buf = stripped[len(OPEN):] if stripped.startswith(OPEN) else buf
+        if CLOSE in buf:
+            self.thinking, self.held = False, ""
+            reasoning, content = buf.split(CLOSE, 1)
+            return reasoning, content.lstrip("\n")
+        keep = next((n for n in range(len(CLOSE) - 1, 0, -1) if buf.endswith(CLOSE[:n])), 0)
+        self.held = buf[len(buf) - keep:] if keep else ""
+        return buf[:len(buf) - keep], ""
+
+    def flush(self):
+        held, self.held = self.held, ""
+        return held
+
+
+def split_message(message):
+    content = message.get("content")
+    if isinstance(content, str) and CLOSE in content and not message.get("reasoning_content"):
+        reasoning, rest = content.split(CLOSE, 1)
+        message["reasoning_content"] = reasoning.replace(OPEN, "", 1).strip()
+        message["content"] = rest.lstrip("\n")
+
+
+class Handler(BaseHTTPRequestHandler):
+    upstream = ""
+
+    def do_GET(self):
+        self.forward(None)
+
+    def do_POST(self):
+        self.forward(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+
+    def forward(self, body):
+        thinking = False
+        if body:
+            try:
+                kwargs = json.loads(body).get("chat_template_kwargs") or {}
+                thinking = bool(kwargs.get("enable_thinking"))
+            except (ValueError, AttributeError):
+                pass
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in SKIP_HEADERS}
+        req = urllib.request.Request(self.upstream + self.path, data=body, headers=headers, method=self.command)
+        try:
+            resp = urllib.request.urlopen(req, timeout=900)
+        except urllib.error.HTTPError as err:
+            resp = err
+        except OSError as err:
+            self.send_error(502, f"upstream: {err}")
+            return
+        with resp:
+            self.send_response(resp.status)
+            for key, value in resp.headers.items():
+                if key.lower() not in SKIP_HEADERS | {"content-encoding"}:
+                    self.send_header(key, value)
+            self.end_headers()
+            stream = "text/event-stream" in resp.headers.get("Content-Type", "")
+            if not thinking or resp.status != 200:
+                self.wfile.write(resp.read())
+            elif stream:
+                self.relay_stream(resp)
+            else:
+                data = resp.read()
+                try:
+                    payload = json.loads(data)
+                    for choice in payload.get("choices", []):
+                        split_message(choice.get("message") or {})
+                    data = json.dumps(payload, ensure_ascii=False).encode()
+                except ValueError:
+                    pass
+                self.wfile.write(data)
+
+    def relay_stream(self, resp):
+        splitters = {}
+        for raw in resp:
+            line = raw.decode("utf-8")
+            if line.startswith("data:") and line[5:].strip() not in ("", "[DONE]"):
+                try:
+                    chunk = json.loads(line[5:])
+                except ValueError:
+                    chunk = None
+                if chunk is not None:
+                    for choice in chunk.get("choices", []):
+                        delta = choice.get("delta") or {}
+                        splitter = splitters.setdefault(choice.get("index", 0), Splitter())
+                        reasoning, content = splitter.feed(delta.get("content") or "")
+                        if choice.get("finish_reason") or delta.get("tool_calls"):
+                            # 还没见到 </think> 就结束或者要调工具：扣住的都算思考
+                            reasoning += splitter.flush()
+                            splitter.thinking = False
+                        if "content" in delta or reasoning:
+                            delta["content"] = content
+                        if reasoning:
+                            delta["reasoning_content"] = (delta.get("reasoning_content") or "") + reasoning
+                    line = "data: " + json.dumps(chunk, ensure_ascii=False) + "\n"
+            self.wfile.write(line.encode("utf-8"))
+            if not line.strip():
+                self.wfile.flush()
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.log_date_time_string(), fmt % args))
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    Handler.upstream = sys.argv[1].rstrip("/")
+    port = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
+    print(f"http://127.0.0.1:{port} → {Handler.upstream}", flush=True)
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
