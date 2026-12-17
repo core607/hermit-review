@@ -16,11 +16,16 @@ UPSTREAM 没填时会当场问地址，记在旁边的 think_proxy.txt 里，下
     http://<模型地址>/edge/v1/chat/completions  →  http://127.0.0.1:8765/edge/v1/chat/completions
 """
 import json
+import socket
 import sys
 from pathlib import Path
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+# 模型一般在内网，不走系统代理（Windows 的 IE 代理设置 Python 也会读，走了就连不上内网）
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 OPEN, CLOSE = "<think>", "</think>"
 SKIP_HEADERS = {"host", "content-length", "accept-encoding", "connection", "transfer-encoding"}
@@ -113,10 +118,11 @@ class Handler(BaseHTTPRequestHandler):
         headers = {k: v for k, v in self.headers.items() if k.lower() not in SKIP_HEADERS}
         req = urllib.request.Request(self.upstream + self.path, data=body, headers=headers, method=self.command)
         try:
-            resp = urllib.request.urlopen(req, timeout=900)
+            resp = OPENER.open(req, timeout=900)
         except urllib.error.HTTPError as err:
             resp = err
         except OSError as err:
+            note(f"连不上模型 {self.upstream}：{getattr(err, 'reason', err)}")
             self.send_error(502, f"upstream: {err}")
             return
         with resp:
@@ -187,6 +193,20 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("%s %s\n" % (self.log_date_time_string(), fmt % args))
 
 
+def check(upstream):
+    """启动时先试着连一下模型，地址或网络不对当场就能看出来。"""
+    parts = urlsplit(upstream)
+    if parts.path not in ("", "/"):
+        print(f"注意：地址里带了路径 {parts.path}，一般只写到域名或 IP 加端口，路径由客户端带过来。")
+    host, port = parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+    try:
+        socket.create_connection((host, port), timeout=5).close()
+        print(f"模型地址 {host}:{port} 能连上。")
+    except OSError as err:
+        print(f"模型地址 {host}:{port} 连不上：{err}")
+        print("检查地址和端口是否和客户端原来直连时用的一样；端口没写时 http 默认 80、https 默认 443。")
+
+
 def main():
     saved = Path(__file__).with_name("think_proxy.txt")
     if len(sys.argv) > 1:
@@ -203,6 +223,7 @@ def main():
         upstream = "http://" + upstream
     Handler.upstream = upstream.rstrip("/")
     port = int(sys.argv[2]) if len(sys.argv) > 2 else PORT
+    check(Handler.upstream)
     try:
         server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     except OSError as err:
