@@ -49,6 +49,10 @@ class Splitter:
         return held
 
 
+def note(text):
+    print("  " + text, file=sys.stderr, flush=True)
+
+
 def split_message(message):
     content = message.get("content")
     if isinstance(content, str) and CLOSE in content and not message.get("reasoning_content"):
@@ -91,22 +95,28 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             stream = "text/event-stream" in resp.headers.get("Content-Type", "")
             if not thinking or resp.status != 200:
-                self.wfile.write(resp.read())
+                data = resp.read()
+                self.wfile.write(data)
+                note(f"原样转发（{'开' if thinking else '没开'}思考，状态 {resp.status}，{len(data)} 字节）")
             elif stream:
-                self.relay_stream(resp)
+                reasoning, content = self.relay_stream(resp)
+                note(f"流式：思考 {reasoning} 字 → reasoning_content，正文 {content} 字")
             else:
                 data = resp.read()
                 try:
                     payload = json.loads(data)
                     for choice in payload.get("choices", []):
                         split_message(choice.get("message") or {})
+                        message = choice.get("message") or {}
+                        note(f"非流式：思考 {len(message.get('reasoning_content') or '')} 字，"
+                             f"正文 {len(message.get('content') or '')} 字")
                     data = json.dumps(payload, ensure_ascii=False).encode()
                 except ValueError:
-                    pass
+                    note("非流式：返回不是 JSON，原样转发")
                 self.wfile.write(data)
 
     def relay_stream(self, resp):
-        splitters = {}
+        splitters, moved, kept = {}, 0, 0
         for raw in resp:
             line = raw.decode("utf-8")
             if line.startswith("data:") and line[5:].strip() not in ("", "[DONE]"):
@@ -125,12 +135,14 @@ class Handler(BaseHTTPRequestHandler):
                             splitter.thinking = False
                         if "content" in delta or reasoning:
                             delta["content"] = content
+                        moved, kept = moved + len(reasoning), kept + len(content)
                         if reasoning:
                             delta["reasoning_content"] = (delta.get("reasoning_content") or "") + reasoning
                     line = "data: " + json.dumps(chunk, ensure_ascii=False) + "\n"
             self.wfile.write(line.encode("utf-8"))
             if not line.strip():
                 self.wfile.flush()
+        return moved, kept
 
     def log_message(self, fmt, *args):
         sys.stderr.write("%s %s\n" % (self.log_date_time_string(), fmt % args))
