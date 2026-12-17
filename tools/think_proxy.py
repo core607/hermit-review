@@ -5,7 +5,7 @@
 
 用法：
     python think_proxy.py http://<模型地址> [端口，默认 8765]
-或者直接双击：第一次会问模型地址，记在旁边的 think_proxy.txt 里，以后双击就直接启动。
+或者直接双击（Windows 用同目录的 think_proxy.bat，内容就是本文件加一行启动命令）：第一次会问模型地址，记在旁边的 think_proxy.txt 里，以后双击就直接启动。
 然后把客户端里的模型地址换成 http://127.0.0.1:8765，路径照旧，例如
     http://<模型地址>/edge/v1/chat/completions  →  http://127.0.0.1:8765/edge/v1/chat/completions
 """
