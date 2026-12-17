@@ -49,6 +49,23 @@ class Splitter:
         return held
 
 
+def content_of(raw):
+    """从一行 SSE 或一整个 JSON 回复里取出正文，只用来判断有没有 </think>。"""
+    line = raw.decode("utf-8", "replace").strip()
+    if line.startswith("data:"):
+        line = line[5:]
+    try:
+        payload = json.loads(line)
+    except ValueError:
+        return ""
+    parts = []
+    for choice in payload.get("choices", []) if isinstance(payload, dict) else []:
+        for key in ("delta", "message"):
+            text = (choice.get(key) or {}).get("content")
+            parts.append(text if isinstance(text, str) else "")
+    return "".join(parts)
+
+
 def note(text):
     print("  " + text, file=sys.stderr, flush=True)
 
@@ -74,8 +91,15 @@ class Handler(BaseHTTPRequestHandler):
         thinking = False
         if body:
             try:
-                kwargs = json.loads(body).get("chat_template_kwargs") or {}
-                thinking = bool(kwargs.get("enable_thinking"))
+                request = json.loads(body)
+                kwargs = request.get("chat_template_kwargs") or {}
+                switch = request.get("thinking") or {}
+                thinking = bool(kwargs.get("enable_thinking") or request.get("enable_thinking")
+                                or (isinstance(switch, dict) and switch.get("type") == "enabled"))
+                # 只打印字段名和思考相关的开关，不打印对话内容
+                note(f"请求字段：{sorted(request)}；chat_template_kwargs={kwargs}；"
+                     f"enable_thinking={request.get('enable_thinking')}；thinking={switch}；"
+                     f"reasoning_effort={request.get('reasoning_effort')}")
             except (ValueError, AttributeError):
                 pass
         headers = {k: v for k, v in self.headers.items() if k.lower() not in SKIP_HEADERS}
@@ -95,9 +119,16 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             stream = "text/event-stream" in resp.headers.get("Content-Type", "")
             if not thinking or resp.status != 200:
-                data = resp.read()
-                self.wfile.write(data)
-                note(f"原样转发（{'开' if thinking else '没开'}思考，状态 {resp.status}，{len(data)} 字节）")
+                size, tail, seen = 0, "", False
+                for raw in resp:  # 逐行转发：流式回复不能等收完再发
+                    self.wfile.write(raw)
+                    size += len(raw)
+                    tail = (tail + content_of(raw))[-len(CLOSE) * 2:]
+                    seen = seen or CLOSE in tail
+                    if not raw.strip():
+                        self.wfile.flush()
+                note(f"原样转发（{'开' if thinking else '没开'}思考，状态 {resp.status}，{size} 字节，"
+                     f"回复里{'有' if seen else '没有'} </think>）")
             elif stream:
                 reasoning, content = self.relay_stream(resp)
                 note(f"流式：思考 {reasoning} 字 → reasoning_content，正文 {content} 字")
