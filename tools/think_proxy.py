@@ -1,15 +1,17 @@
 """本地小代理：把 vLLM（没配 reasoning parser）混在 content 里的思考挪到 reasoning_content，客户端就能折叠思考。
 
-只处理请求里 chat_template_kwargs.enable_thinking 为 true 的对话：回复里第一个 </think> 之前的文字算思考，
+只处理开了思考的请求（chat_template_kwargs.enable_thinking、顶层 enable_thinking 或 thinking.type=enabled）：回复里第一个 </think> 之前的文字算思考，
 之后的才是正文。其他请求原样转发。只用标准库，Python 3.9+。
 
 用法：
     python think_proxy.py http://<模型地址> [端口，默认 8765]
+或者直接双击：第一次会问模型地址，记在旁边的 think_proxy.txt 里，以后双击就直接启动。
 然后把客户端里的模型地址换成 http://127.0.0.1:8765，路径照旧，例如
     http://<模型地址>/edge/v1/chat/completions  →  http://127.0.0.1:8765/edge/v1/chat/completions
 """
 import json
 import sys
+from pathlib import Path
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -180,13 +182,39 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    if len(sys.argv) < 2:
-        sys.exit(__doc__)
-    Handler.upstream = sys.argv[1].rstrip("/")
+    saved = Path(__file__).with_name("think_proxy.txt")
+    if len(sys.argv) > 1:
+        upstream = sys.argv[1]
+    elif saved.exists() and saved.read_text(encoding="utf-8").strip():
+        upstream = saved.read_text(encoding="utf-8").strip()
+    else:
+        upstream = input("公司模型地址，只写到域名或 IP（例如 http://10.0.0.1:8000）：").strip()
+        if not upstream.startswith(("http://", "https://")):
+            upstream = "http://" + upstream
+        saved.write_text(upstream + "\n", encoding="utf-8")
+        print(f"已记在 {saved}，要改地址就改这个文件或者删掉它重新输入。")
+    Handler.upstream = upstream.rstrip("/")
     port = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
-    print(f"http://127.0.0.1:{port} → {Handler.upstream}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as err:
+        raise SystemExit(f"端口 {port} 用不了（是不是已经开着一个了？）：{err}")
+    print(f"代理已启动：http://127.0.0.1:{port} → {Handler.upstream}（关掉这个窗口就停）", flush=True)
+    server.serve_forever()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except (SystemExit, Exception) as err:
+        # 双击运行时窗口会一闪而过，停一下让人看清报错
+        if isinstance(err, SystemExit):
+            print(err)
+        else:
+            import traceback
+            traceback.print_exc()
+        if len(sys.argv) < 2:
+            input("按回车关闭")
+        sys.exit(1)
