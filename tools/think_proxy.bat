@@ -1,4 +1,9 @@
 @python -x "%~f0" %* & (if errorlevel 9009 echo Python not found. Install Python 3.9+ first. & pause) & goto :eof
+# ===== 在这里填模型地址，填好保存，以后双击就直接启动；可以把整个文件发给同事 =====
+UPSTREAM = ""  # 只写到域名或 IP，例如 "http://10.0.0.1:8000"
+PORT = 8765
+# ===========================================================================
+
 """本地小代理：把 vLLM（没配 reasoning parser）混在 content 里的思考挪到 reasoning_content，客户端就能折叠思考。
 
 只处理开了思考的请求（chat_template_kwargs.enable_thinking、顶层 enable_thinking 或 thinking.type=enabled）：回复里第一个 </think> 之前的文字算思考，
@@ -6,7 +11,8 @@
 
 用法：
     python think_proxy.py http://<模型地址> [端口，默认 8765]
-或者直接双击（Windows 用同目录的 think_proxy.bat，内容就是本文件加一行启动命令）：第一次会问模型地址，记在旁边的 think_proxy.txt 里，以后双击就直接启动。
+或者在文件开头填好 UPSTREAM 后直接双击（Windows 用同目录的 think_proxy.bat，内容就是本文件加一行启动命令）。
+UPSTREAM 没填时会当场问地址，记在旁边的 think_proxy.txt 里，下次不再问。
 然后把客户端里的模型地址换成 http://127.0.0.1:8765，路径照旧，例如
     http://<模型地址>/edge/v1/chat/completions  →  http://127.0.0.1:8765/edge/v1/chat/completions
 """
@@ -186,16 +192,18 @@ def main():
     saved = Path(__file__).with_name("think_proxy.txt")
     if len(sys.argv) > 1:
         upstream = sys.argv[1]
+    elif UPSTREAM.strip():
+        upstream = UPSTREAM.strip()
     elif saved.exists() and saved.read_text(encoding="utf-8").strip():
         upstream = saved.read_text(encoding="utf-8").strip()
     else:
-        upstream = input("公司模型地址，只写到域名或 IP（例如 http://10.0.0.1:8000）：").strip()
-        if not upstream.startswith(("http://", "https://")):
-            upstream = "http://" + upstream
+        upstream = input("模型地址，只写到域名或 IP（例如 http://10.0.0.1:8000）：").strip()
         saved.write_text(upstream + "\n", encoding="utf-8")
         print(f"已记在 {saved}，要改地址就改这个文件或者删掉它重新输入。")
+    if not upstream.startswith(("http://", "https://")):
+        upstream = "http://" + upstream
     Handler.upstream = upstream.rstrip("/")
-    port = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
+    port = int(sys.argv[2]) if len(sys.argv) > 2 else PORT
     try:
         server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     except OSError as err:
