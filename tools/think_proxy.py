@@ -1,6 +1,6 @@
 # ===== 在这里填模型地址，填好保存，以后双击就直接启动；可以把整个文件发给同事 =====
 UPSTREAM = ""  # 只写到域名或 IP，例如 "http://10.0.0.1:8000"
-PORT = 8765
+PORT = 8765  # 代理在本机 127.0.0.1 监听的端口，不是模型端口；模型端口写在上面的 UPSTREAM
 # ===========================================================================
 
 """本地小代理：把 vLLM（没配 reasoning parser）混在 content 里的思考挪到 reasoning_content，客户端就能折叠思考。
@@ -195,10 +195,24 @@ class Handler(BaseHTTPRequestHandler):
 
 def check(upstream):
     """启动时先试着连一下模型，地址或网络不对当场就能看出来。"""
-    parts = urlsplit(upstream)
-    if parts.path not in ("", "/"):
-        print(f"注意：地址里带了路径 {parts.path}，一般只写到域名或 IP 加端口，路径由客户端带过来。")
-    host, port = parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+    example = "例如 http://10.0.0.1:8000"
+    try:
+        parts = urlsplit(upstream)
+        if not parts.hostname or parts.username is not None:
+            raise SystemExit("UPSTREAM 只填模型的域名或 IP 和端口，" + example)
+        # 方括号内的 IPv6 地址本身也有冒号，只看右括号后面的部分。
+        if parts.netloc.rsplit("]", 1)[-1].count(":") > 1:
+            raise SystemExit("UPSTREAM 的端口写了两遍或地址格式不对。端口只写一次，" + example)
+        if parts.path not in ("", "/") or parts.query or parts.fragment:
+            raise SystemExit("UPSTREAM 不要带路径或参数，只写到域名或 IP 加端口，" + example
+                             + "。/edge/v1/chat/completions 等路径留在客户端。")
+        host, port = parts.hostname, parts.port
+        if port == 0 or parts.netloc.endswith(":"):
+            raise ValueError
+        if port is None:
+            port = 443 if parts.scheme == "https" else 80
+    except ValueError:
+        raise SystemExit("UPSTREAM 地址或端口格式不对，端口应为 1 到 65535 的数字，" + example)
     try:
         socket.create_connection((host, port), timeout=5).close()
         print(f"模型地址 {host}:{port} 能连上。")
@@ -208,6 +222,7 @@ def check(upstream):
 
 
 def main():
+    remember = False
     saved = Path(__file__).with_name("think_proxy.txt")
     if len(sys.argv) > 1:
         upstream = sys.argv[1]
@@ -217,13 +232,15 @@ def main():
         upstream = saved.read_text(encoding="utf-8").strip()
     else:
         upstream = input("模型地址，只写到域名或 IP（例如 http://10.0.0.1:8000）：").strip()
-        saved.write_text(upstream + "\n", encoding="utf-8")
-        print(f"已记在 {saved}，要改地址就改这个文件或者删掉它重新输入。")
+        remember = True
     if not upstream.startswith(("http://", "https://")):
         upstream = "http://" + upstream
     Handler.upstream = upstream.rstrip("/")
     port = int(sys.argv[2]) if len(sys.argv) > 2 else PORT
     check(Handler.upstream)
+    if remember:
+        saved.write_text(upstream + "\n", encoding="utf-8")
+        print(f"已记在 {saved}，要改地址就改这个文件或者删掉它重新输入。")
     try:
         server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     except OSError as err:
