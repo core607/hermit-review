@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Gitee Scan 规则集导入试水文件（按 SonarQube 质量配置备份格式写的，格式未经官方确认）。
+  只放了 3 条规则，分别代表三档定级：
+    vue/require-v-for-key  防 bug（Vue 官方 Priority A）  → 缺陷 / 严重
+    vue/attribute-hyphenation  可读性（Priority B）        → 规范 / 次要
+    vue/html-indent  纯格式（缩进）                         → 规范 / 提示
+  导入失败时，先对照导出 CSV 改这两处再试：
+    language：语言标识（可试 vue、js、javascript）
+    repositoryKey：规则来源 / 工具名（可试 eslint、eslint-vue、vue）
+  priority 是 Sonar 的五档：BLOCKER、CRITICAL、MAJOR、MINOR、INFO（从高到低）
+  type 是 Sonar 的三类：BUG（缺陷）、VULNERABILITY（安全）、CODE_SMELL（规范）
+-->
+<profile>
+  <name>Vue3 定级试导入</name>
+  <language>vue</language>
+  <rules>
+    <rule>
+      <repositoryKey>eslint</repositoryKey>
+      <key>vue/require-v-for-key</key>
+      <type>BUG</type>
+      <priority>CRITICAL</priority>
+      <parameters/>
+    </rule>
+    <rule>
+      <repositoryKey>eslint</repositoryKey>
+      <key>vue/attribute-hyphenation</key>
+      <type>CODE_SMELL</type>
+      <priority>MINOR</priority>
+      <parameters/>
+    </rule>
+    <rule>
+      <repositoryKey>eslint</repositoryKey>
+      <key>vue/html-indent</key>
+      <type>CODE_SMELL</type>
+      <priority>INFO</priority>
+      <parameters/>
+    </rule>
+  </rules>
+</profile>
