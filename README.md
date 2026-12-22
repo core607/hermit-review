@@ -69,7 +69,7 @@ queue = ReviewQueue(handle, on_failure=on_failure)
 - 传 `file_url=blob_url`，文件名会变成指向本次提交的链接（`<仓库网页>/blob/<提交>/<路径>`，Gitee / GitHub 通用）。
 
 ```python
-board = ProgressBoard(post, update, queue=queue)   # post(job, body) -> 评论 id；update(job, 评论 id, body)
+board = ProgressBoard(post, update, queue=queue, model=settings.CODEBUDDY_MODEL)
 
 if queue.submit(job):                 # webhook 里
     await board.enqueued(job)
