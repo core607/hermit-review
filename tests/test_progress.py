@@ -200,3 +200,22 @@ def test_SSH克隆地址不生成文件链接():
     job = make_job()
     job.payload.repo_url = "git@git.example:team/demo.git"
     assert blob_url(job, "src/login.py") is None
+
+
+def test_配置模型从排队到长考都可见():
+    async def run():
+        post = AsyncMock(return_value=1)
+        board = ProgressBoard(post, AsyncMock(), min_gap=0, model="deepseek-test", clock=lambda: 0)
+        job = make_job()
+        await board.enqueued(job)
+        label = "配置模型：`deepseek-test`"
+        assert label in post.await_args.args[1]
+        progress = board.begin(job)
+        assert label in progress.render()
+        progress.on_step({"kind": "workspace", "root": "/w", "files": []})
+        board.clock = lambda: 200
+        assert label in progress.render()
+        await progress.finish("完成")
+        assert "配置模型" not in make_board(post, AsyncMock()).queue_text(job)
+
+    asyncio.run(run())

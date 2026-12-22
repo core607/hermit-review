@@ -373,6 +373,7 @@ class ProgressComment:
         head = f"**AI 评审进行中** · 已用时 {_minutes(now - self._started)}"
         if self._attempt > 1:
             head += f" · 第 {self._attempt} 次尝试"
+        head += board._model_suffix
         line = self._line
         if self._phase != "checkout" and now - self._active_at > IDLE_SECONDS:
             # 实测一轮长考常有两三分钟，最长近七分钟；写出想了多久，免得像卡住了
@@ -456,11 +457,14 @@ class ProgressBoard:
                  interval: float = 60.0, footprint: Footprint = "details",
                  file_url: Callable[[Job, str], str | None] | None = None, min_gap: float = 5.0,
                  bar_image: str | Sequence[str] | None = None,
+                 model: str | None = None,
                  tz: tzinfo = BEIJING,
                  clock: Callable[[], float] = time.monotonic,
                  now: Callable[[tzinfo], datetime] = datetime.now):
         """footprint：结果下面的评审足迹。"details" 是可折叠的完整清单（平台要支持 <details>），
         "line" 只写一行摘要，"none" 不写。
+
+        model 是发起评审时配置的公开模型名，不代表网关实际路由。
 
         file_url(job, 相对路径) 返回文件在平台上的网址，进度和足迹里的文件名就会变成链接，
         Gitee / GitHub 直接传 file_url=blob_url。不传就不加链接。
@@ -480,6 +484,8 @@ class ProgressBoard:
         if bar_image is not None and not isinstance(bar_image, str) and len(bar_image) != BAR_CELLS + 1:
             raise ValueError(f"bar_image 列表要有 {BAR_CELLS + 1} 个地址")
         self.bar_image = bar_image
+        label = " ".join((model or "").split()).replace("`", "")
+        self._model_suffix = f" · 配置模型：`{label}`" if label else ""
         self._tz = tz
         self.clock = clock
         self._now = now
@@ -533,7 +539,7 @@ class ProgressBoard:
             detail = "，".join(part for part in (f"{running} 个评审中" if running else "",
                                                   f"{waiting} 个等待中" if waiting else "") if part)
             line = f"**AI 评审排队中** · 前面还有 {ahead} 个 PR（{detail}）"
-        return f"{line}\n\n最后更新 {self.wall()}。\n"
+        return f"{line}{self._model_suffix}\n\n最后更新 {self.wall()}。\n"
 
     async def _write_queued(self, job: Job) -> None:
         slot = self._slots.get(job.review_id)
