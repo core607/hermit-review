@@ -12,6 +12,7 @@ PORT = 8765  # 代理在本机 127.0.0.1 监听的端口，不是模型端口；
 用法：
     python think_proxy.py http://<模型地址> [端口，默认 8765]
 或者在文件开头填好 UPSTREAM 后直接双击（Windows 用同目录的 think_proxy.bat，内容就是本文件加一行启动命令）。
+可选 --inspect-prompts：在本地终端检查请求中的系统指令和工具定义，不改写请求。
 UPSTREAM 没填时会当场问地址，记在旁边的 think_proxy.txt 里，下次不再问。
 然后把客户端里的模型地址换成 http://127.0.0.1:8765，路径照旧，例如
     http://<模型地址>/edge/v1/chat/completions  →  http://127.0.0.1:8765/edge/v1/chat/completions
@@ -92,7 +93,55 @@ def split_message(message):
         message["content"] = rest.lstrip("\n")
 
 
+def prompt_report(request):
+    """只展示指令和工具声明；普通消息只显示角色、长度和测试规则标记位置。"""
+    def texts(content):
+        if isinstance(content, str):
+            return content
+        if not isinstance(content, list):
+            return ""
+        return "\n".join(b["text"] for b in content if isinstance(b, dict)
+                         and b.get("type") in ("text", "input_text")
+                         and isinstance(b.get("text"), str))
+
+    messages = request.get("messages", request.get("input"))
+    if not isinstance(messages, list):
+        return None
+    rows = []
+    for key in ("system", "instructions"):
+        if key in request:
+            rows.append({"role": key, "text": texts(request[key])})
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role not in ("system", "developer", "user", "assistant", "tool", "function"):
+            role = "other"
+        text = texts(msg.get("content"))
+        row = {"role": role, "chars": len(text), "rule_probe": "RULE_ZH_01" in text}
+        if role in ("system", "developer"):
+            row["text"] = text
+        rows.append(row)
+    tools = []
+    for tool in request.get("tools") or request.get("functions") or []:
+        if isinstance(tool, dict):
+            fn = tool.get("function", tool)
+            if isinstance(fn, dict):
+                tools.append({k: fn[k] for k in ("name", "description", "parameters", "input_schema") if k in fn})
+    return {"messages": rows, "tool_count": len(tools), "tools": tools}
+
+
+def inspect_prompt(request):
+    try:
+        report = prompt_report(request)
+        if report is not None:
+            note(json.dumps(report, ensure_ascii=False, indent=2))
+    except Exception:
+        note("请求诊断失败，仍按原样转发。")
+
+
 class Handler(BaseHTTPRequestHandler):
+    inspect_prompts = False
     upstream = ""
 
     def do_GET(self):
@@ -106,6 +155,8 @@ class Handler(BaseHTTPRequestHandler):
         if body:
             try:
                 request = json.loads(body)
+                if self.inspect_prompts:
+                    inspect_prompt(request)
                 kwargs = request.get("chat_template_kwargs") or {}
                 switch = request.get("thinking") or {}
                 thinking = bool(kwargs.get("enable_thinking") or request.get("enable_thinking")
@@ -223,6 +274,10 @@ def check(upstream):
 
 
 def main():
+    if "--inspect-prompts" in sys.argv[1:]:
+        sys.argv.remove("--inspect-prompts")
+        Handler.inspect_prompts = True
+        note("诊断模式：终端将显示系统指令和工具定义，可能含内部信息。请用空项目测试，勿外发。")
     remember = False
     saved = Path(__file__).with_name("think_proxy.txt")
     if len(sys.argv) > 1:
